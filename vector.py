@@ -278,6 +278,55 @@ def snap(direction):
     return cmath.exp(1j * target) if abs(angle - target) <= SNAP else direction
 
 
+def keep_curves_round(pieces, points, unit):
+    """Turn back into curve a line that bends gently into a neighbor and lies on a circle larger than
+    itself together with that neighbor: a flattened stretch of a curve, such as the facets around a
+    circle, rather than an edge. Checking one side at a time catches facets that end at a real corner
+    where another shape covers the curve. Polygon corners turn 45 degrees or more, and a rounded
+    rectangle's side with its corner does not fit one circle, so those stay lines."""
+    n = len(points)
+    span = lambda i, j: [points[k % n] for k in range(i, j + 1)]
+    steps = 4  # samples in about two source pixels
+
+    def heading(piece, at_end):
+        if piece[0] == "line":
+            return piece[4]
+        i, j = piece[1], piece[2]
+        if at_end:
+            return points[j % n] - points[(j - min(steps, j - i)) % n]
+        return points[(i + min(steps, j - i)) % n] - points[i % n]
+
+    def gentle(a, b):
+        return abs(a) > 1e-9 and abs(b) > 1e-9 and abs(cmath.phase(b / a)) < math.radians(30)
+
+    def on_circle(i, j):
+        fit = fit_circle(span(i, j))
+        return fit and fit[1] > abs(points[j % n] - points[i % n]) / 2 and fit[3] <= 0.2 * unit and fit[2] <= 0.6 * unit
+
+    flattened = []
+    for k, piece in enumerate(pieces):
+        before, after = pieces[k - 1], pieces[(k + 1) % len(pieces)]
+        if piece[0] != "line" or len(pieces) < 3:
+            continue
+        i, j = piece[1], piece[2]
+        if ((gentle(heading(before, True), piece[4]) and on_circle(i - (j - i), j))
+                or (gentle(piece[4], heading(after, False)) and on_circle(i, j + (j - i)))):
+            flattened.append(k)
+    if not flattened:
+        return pieces
+    for k in flattened:
+        pieces[k][0] = "curve"
+    merged = []
+    for piece in pieces:
+        if merged and piece[0] == merged[-1][0] == "curve":
+            merged[-1][2] = piece[2]
+        else:
+            merged.append(piece)
+    if len(merged) > 1 and merged[0][0] == merged[-1][0] == "curve":
+        merged[-1][2] = merged.pop(0)[2] + n
+    return merged
+
+
 def regular_subpath(segments, unit, stats):
     points, where = dense(segments, unit)
     if len(points) < 12:
@@ -324,6 +373,7 @@ def regular_subpath(segments, unit, stats):
         k = j
     if len(pieces) > 1 and pieces[0][0] == pieces[-1][0] == "curve":
         pieces[-1][2] = pieces.pop(0)[2] + n
+    pieces = keep_curves_round(pieces, points, unit)
     if not any(piece[0] == "line" for piece in pieces):
         return segments
     for piece in pieces:
