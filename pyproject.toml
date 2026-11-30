@@ -1,0 +1,29 @@
+# Settings for the development tools; the app needs only requirements.txt.
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, bugbear, bandit (security), pyupgrade.
+select = ["E", "F", "W", "B", "S", "UP"]
+ignore = [
+    "S603",  # subprocess with a list of arguments and no shell: the worker and potrace only
+    "S607",  # potrace is found on PATH, as packages.txt installs it on Community Cloud
+    "E731",  # short formulas in vector.py and gradient.py read better as named lambdas
+    "B905",  # zip() of a list and its own tail is meant to stop at the shorter one
+    "S314",  # ElementTree parses only SVGs written by VTracer, Potrace and this package, never uploads
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]  # assert is how pytest checks
+"bench/**" = ["S311"]  # random artwork for the benchmark, not secrets
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: drives the running app in a browser (needs `playwright install chromium`)"]
+addopts = "-m 'not e2e'"
+filterwarnings = [
+    # Raised inside pytest-playwright's own fixtures, not by these tests.
+    "ignore:Session-scoped fixtures defined as instance methods:pytest.PytestRemovedIn10Warning",
+]

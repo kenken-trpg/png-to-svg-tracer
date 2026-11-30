@@ -140,48 +140,70 @@ def smooth_path(points, closed):
     return segments
 
 
-def center(points, ink, estimate):
+def sample(blurred, points):
+    """Bilinear values of `blurred` at points given as complex x + iy in pixel units (pixel centers at
+    .5), 0 outside. The float32 products match NumPy scalar arithmetic on the same values."""
+    height, width = blurred.shape
+    x, y = points.real - 0.5, points.imag - 0.5
+    x0, y0 = np.floor(x), np.floor(y)
+    inside = (x0 >= 0) & (x0 < width - 1) & (y0 >= 0) & (y0 < height - 1)
+    fx, fy = x - x0, y - y0
+    c, r = np.where(inside, x0, 0).astype(np.intp), np.where(inside, y0, 0).astype(np.intp)
+    gx, hx = (1 - fx).astype(np.float32), fx.astype(np.float32)
+    a = blurred[r, c] * gx + blurred[r, c + 1] * hx
+    b = blurred[r + 1, c] * gx + blurred[r + 1, c + 1] * hx
+    values = a * (1 - fy).astype(np.float32) + b * fy.astype(np.float32)
+    return np.where(inside, values.astype(np.float64), 0.0)
+
+
+def edges(blurred, points, directions, estimate):
+    """Distance from each point along its direction to where the ink falls below half, interpolated
+    between samples a quarter pixel apart; NaN when it does not within estimate + 2."""
+    steps, t = [], 0.0
+    while t < estimate + 2:
+        t += 0.25
+        steps.append(t)
+    if not steps:
+        return np.full(len(points), np.nan)
+    steps = np.array(steps)
+    values = sample(blurred, points[:, None] + directions[:, None] * steps[None, :])
+    previous = np.concatenate([sample(blurred, points)[:, None], values[:, :-1]], 1)
+    below = values < 0.5
+    first = below.argmax(1)
+    rows = np.arange(len(points))
+    current, before = values[rows, first], previous[rows, first]
+    distance = steps[first] - 0.25 * (0.5 - current) / np.maximum(before - current, 1e-6)
+    return np.where(below.any(1), distance, np.nan)
+
+
+def center(points, blurred, estimate):
     """Move each point midway between the ink's edges across the line; return the points and the
-    widths measured there. Thinning leaves the skeleton up to half a pixel off-center."""
-    height, width = ink.shape
-    blurred = None
-    try:
-        import cv2
-        # Edges at half the ink's value, interpolated between pixels.
-        blurred = cv2.GaussianBlur(ink.astype(np.float32), (3, 3), 0.6)
-    except ImportError:
-        blurred = ink.astype(np.float32)
-
-    def value(p):
-        x, y = p.real - 0.5, p.imag - 0.5
-        x0, y0 = int(math.floor(x)), int(math.floor(y))
-        if not (0 <= x0 < width - 1 and 0 <= y0 < height - 1):
-            return 0.0
-        fx, fy = x - x0, y - y0
-        a = blurred[y0, x0] * (1 - fx) + blurred[y0, x0 + 1] * fx
-        b = blurred[y0 + 1, x0] * (1 - fx) + blurred[y0 + 1, x0 + 1] * fx
-        return float(a * (1 - fy) + b * fy)
-
-    def edge(p, direction):
-        previous = value(p)
-        t = 0.0
-        while t < estimate + 2:
-            t += 0.25
-            current = value(p + direction * t)
-            if current < 0.5:
-                return t - 0.25 * (0.5 - current) / max(previous - current, 1e-6)
-            previous = current
-        return None
-
+    widths measured there. Thinning leaves the skeleton up to half a pixel off-center. `blurred` is the
+    ink as float32, slightly blurred so edges fall between pixels."""
+    n = len(points)
+    if not n:
+        return [], []
+    inked = sample(blurred, np.array(points)) >= 0.5
+    measure, normals = [], []
+    for k in range(n):
+        a, b = points[max(0, k - 2)], points[min(n - 1, k + 2)]
+        if abs(b - a) < 1e-9 or not inked[k]:
+            continue
+        measure.append(k)
+        normals.append((b - a) / abs(b - a) * 1j)
+    found = {}
+    if measure:
+        at, across = np.array([points[k] for k in measure]), np.array(normals)
+        plus = edges(blurred, at, across, estimate).tolist()
+        minus = edges(blurred, at, -across, estimate).tolist()
+        found = dict(zip(measure, zip(plus, minus, normals, strict=True), strict=True))
     moved, widths = [], []
     for k, p in enumerate(points):
-        a, b = points[max(0, k - 2)], points[min(len(points) - 1, k + 2)]
-        if abs(b - a) < 1e-9 or value(p) < 0.5:
+        if k not in found:
             moved.append(p)
             continue
-        normal = (b - a) / abs(b - a) * 1j
-        plus, minus = edge(p, normal), edge(p, -normal)
-        if plus is None or minus is None:
+        plus, minus, normal = found[k]
+        if math.isnan(plus) or math.isnan(minus):
             moved.append(p)
             continue
         # Across a crossing or a fork the edges belong to other lines: keep the skeleton there.
@@ -199,6 +221,8 @@ def trace(ink, unit):
     import cv2
 
     distance = cv2.distanceTransform(ink.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    # Edges at half the ink's value, interpolated between pixels.
+    blurred = cv2.GaussianBlur(ink.astype(np.float32), (3, 3), 0.6)
     skeleton = thin(ink)
     lines, degree = walk(skeleton)
     # Drop short spurs: thinning leaves them at corners and blobs of the line.
@@ -220,7 +244,7 @@ def trace(ink, unit):
         # On ruled lines of width 3-15 px at 0-45 degrees, twice the distance to the paper was 0.3-1.0
         # px more than the width.
         estimate = 2 * float(np.median(inner)) - 0.6
-        points, widths = center(points, ink, estimate)
+        points, widths = center(points, blurred, estimate)
         if len(widths) > 2 * trim + 2:
             widths = sorted(widths)[:len(widths) * 3 // 4]
         if widths:
@@ -248,14 +272,15 @@ def trace(ink, unit):
 
 def write_svg(paths, size, destination, color="#000000", under=None):
     """Write strokes grouped by width; `under` is SVG markup drawn beneath them (filled shapes)."""
-    import compact
+    from . import compact
 
     width, height = size
     groups = {}
     for segments, closed, w in paths:
         groups.setdefault(round(w * 2) / 2, []).append((segments, closed))
     body = "".join(f'<path fill="none" stroke="{color}" stroke-width="{w:g}" stroke-linecap="round" '
-                   f'stroke-linejoin="round" d="{compact.format_subpaths([s for s, _ in items], 0.1, [c for _, c in items])}"/>'
+                   f'stroke-linejoin="round" '
+                   f'd="{compact.format_subpaths([s for s, _ in items], 0.1, [c for _, c in items])}"/>'
                    for w, items in sorted(groups.items()))
     destination.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
                            f'viewBox="0 0 {width} {height}">{under or ""}{body}</svg>', encoding="utf-8")

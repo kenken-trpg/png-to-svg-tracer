@@ -1,0 +1,26 @@
+# Weekly update pull requests. CI (.github/workflows/ci.yml) converts images on Python 3.12 and 3.14
+# with every update, since a native library such as VTracer can crash on one Python version only.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Tokyo
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    groups:
+      # Test and lint tools change no behavior of the app: one pull request for all of them.
+      dev-tools:
+        patterns: [pytest*, playwright, ruff, pip-audit]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Tokyo
+    labels: [dependencies]
+    groups:
+      actions:
+        patterns: ["*"]

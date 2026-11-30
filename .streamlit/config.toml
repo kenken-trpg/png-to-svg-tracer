@@ -1,2 +1,13 @@
 [server]
+# MiB; app.py and the worker also check 10 MiB and 16 million pixels.
 maxUploadSize = 10
+# Explicit, in case a default changes: cross-site request forgery protection for uploads.
+enableXsrfProtection = true
+
+[client]
+# A public app should not show tracebacks with server paths: the type of an unexpected error is
+# shown, and the full error goes to the server log (Manage app → Cloud logs).
+showErrorDetails = "type"
+
+[browser]
+gatherUsageStats = false

@@ -102,7 +102,8 @@ def radial(region, flat_region, count, x, y, channels, neighbors, pairs, steps, 
             error, coefficients = 0.0, []
             for c in channels:
                 values = c[trial]
-                slope = float(((distance - mean_d) * (values - values.mean())).mean() / spread) if spread > 1e-9 else 0.0
+                covariance = ((distance - mean_d) * (values - values.mean())).mean()
+                slope = float(covariance / spread) if spread > 1e-9 else 0.0
                 intercept = float(values.mean() - slope * mean_d)
                 error += float(((intercept + slope * distance - values) ** 2).sum())
                 coefficients.append((intercept, slope))
@@ -282,7 +283,8 @@ def apply(svg_path, ramps, colors):
         hex1 = "#" + "".join(f"{int(round(v)):02x}" for v in color1)
         name = f"ramp{k}"
         # VTracer averages its clusters, which moves a color by a level or two; placeholders are 3 apart.
-        matches = [f for f in fills if max(abs(int(f[1 + 2 * i:3 + 2 * i], 16) - placeholder[i]) for i in range(3)) <= 2]
+        matches = [f for f in fills
+                   if max(abs(int(f[1 + 2 * i:3 + 2 * i], 16) - placeholder[i]) for i in range(3)) <= 2]
         if not matches:
             continue
         for fill in matches:

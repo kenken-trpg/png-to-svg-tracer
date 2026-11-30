@@ -34,7 +34,7 @@ import resvg_py
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import trace  # noqa: E402
+from tracer import worker  # noqa: E402
 
 SIZE = 512
 COLORS = ["#d62828", "#1d3557", "#2a9d8f", "#f4a261", "#6a4c93", "#111111", "#ffb703"]
@@ -60,7 +60,8 @@ def artwork(rng, kind, only=None):
             width = rng.choice([4, 6, 9])
             shapes.append(f'<polyline points="{points}" fill="none" stroke="#111" stroke-width="{width}" '
                           f'stroke-linejoin="round" stroke-linecap="round"/>')
-            shapes.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r / 2:.1f}" fill="none" stroke="#111" stroke-width="{width}"/>')
+            shapes.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r / 2:.1f}" fill="none" stroke="#111" '
+                          f'stroke-width="{width}"/>')
             continue
         shape = rng.choice(["circle", "rect", "polygon", "blob"])
         shape = only or shape
@@ -73,7 +74,8 @@ def artwork(rng, kind, only=None):
         elif shape == "roundrect":
             angle = rng.uniform(-30, 30)
             shapes.append(f'<rect x="{cx - r:.1f}" y="{cy - r / 2:.1f}" width="{2 * r:.1f}" height="{r:.1f}" '
-                          f'rx="{r * rng.uniform(0.1, 0.3):.1f}" transform="rotate({angle:.1f} {cx:.1f} {cy:.1f})" {fill}/>')
+                          f'rx="{r * rng.uniform(0.1, 0.3):.1f}" '
+                          f'transform="rotate({angle:.1f} {cx:.1f} {cy:.1f})" {fill}/>')
         elif shape == "rect":
             angle = rng.uniform(-30, 30)
             shapes.append(f'<rect x="{cx - r:.1f}" y="{cy - r / 2:.1f}" width="{2 * r:.1f}" height="{r:.1f}" '
@@ -83,7 +85,8 @@ def artwork(rng, kind, only=None):
                         for dx, dy in ((-r, -r / 2), (r, -r / 2), (r, r / 2), (-r, r / 2))]
         elif shape == "polygon":
             n = rng.choice([3, 5, 6])
-            vertices = [(cx + r * math.cos(2 * math.pi * i / n + 0.3), cy + r * math.sin(2 * math.pi * i / n + 0.3)) for i in range(n)]
+            vertices = [(cx + r * math.cos(2 * math.pi * i / n + 0.3), cy + r * math.sin(2 * math.pi * i / n + 0.3))
+                        for i in range(n)]
             shapes.append(f'<polygon points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in vertices)}" {fill}/>')
             corners += vertices
         else:
@@ -152,7 +155,7 @@ def run_case(degraded, color, preset, denoise, engine):
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         degraded.save(directory / "input.png")
-        code = trace.convert(directory, color, preset, denoise, engine)
+        code = worker.convert(directory, color, preset, denoise, engine)
         if code:
             raise RuntimeError(f"convert exited {code}")
         svg = (directory / "output.svg").read_text(encoding="utf-8")
@@ -200,7 +203,8 @@ def main():
                     output.save(args.save / f"restored-{preset}-{denoise}.png")
             rows.append((preset, denoise, results))
 
-    print(f"{args.cases} {args.only or args.kind}{' aliased' if args.aliased else ''} cases, input edge {args.edge}, engine {args.engine}")
+    print(f"{args.cases} {args.only or args.kind}{' aliased' if args.aliased else ''} cases, "
+          f"input edge {args.edge}, engine {args.engine}")
     print(f"{'preset':8} {'denoise':8} {'psnr':>7} {'wrong%':>7} {'corner%':>8} {'dev':>6} {'pts':>7} {'kib':>7}")
     for preset, denoise, results in rows:
         psnr, wrong, corner, dev, pts, kib = (float(np.nanmean(column)) if not np.isnan(column).all() else float("nan")

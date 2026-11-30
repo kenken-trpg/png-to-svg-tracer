@@ -11,7 +11,7 @@ import math
 import re
 from xml.etree import ElementTree as ET
 
-import vector
+from . import vector
 
 NS = "http://www.w3.org/2000/svg"
 

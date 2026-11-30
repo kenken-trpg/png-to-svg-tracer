@@ -562,7 +562,8 @@ def hidden(points, unit, above, canvas, center, offsets):
     reach = max(map(abs, offsets)) + unit
     x0, y0, x1, y1 = (center.real - abs(center - points[0]) - reach, center.imag - abs(center - points[0]) - reach,
                       center.real + abs(center - points[0]) + reach, center.imag + abs(center - points[0]) + reach)
-    above = [[entry for entry in shape if entry[0][0] <= x1 and entry[0][2] >= x0 and entry[0][1] <= y1 and entry[0][3] >= y0]
+    above = [[entry for entry in shape
+              if entry[0][0] <= x1 and entry[0][2] >= x0 and entry[0][1] <= y1 and entry[0][3] >= y0]
              for shape in above]
     above = [shape for shape in above if shape]
     covered = coverage(above, (x0, y0, x1, y1), 0.5 * unit, unit)
@@ -628,7 +629,8 @@ def splice_arcs(segments, points, where, center, radius, offsets, unit):
     # Arcs too short to matter stay as traced.
     for run in runs:
         if run[0]:
-            sweep = sum(cmath.phase((points[(k + 1) % n] - center) / (points[k % n] - center)) for k in range(run[1], run[2]))
+            sweep = sum(cmath.phase((points[(k + 1) % n] - center) / (points[k % n] - center))
+                        for k in range(run[1], run[2]))
             if abs(sweep) < math.radians(15) or run[2] - run[1] < 6:
                 run[0] = False
             run.append(sweep)
@@ -687,7 +689,8 @@ def regular_subpath(segments, unit, stats, sampled=None):
         a, b, c = points[vertices[k - 1]], points[vertices[k]], points[vertices[(k + 1) % len(vertices)]]
         return abs(cmath.phase((c - b) / (b - a))) if abs(b - a) > 1e-9 and abs(c - b) > 1e-9 else 0
     first = max(range(len(vertices)), key=bend)
-    vertices = [v if v >= vertices[first] else v + n for v in vertices[first:] + vertices[:first]] + [vertices[first] + n]
+    vertices = [v if v >= vertices[first] else v + n for v in vertices[first:] + vertices[:first]]
+    vertices.append(vertices[0] + n)
     span = lambda i, j: [points[k % n] for k in range(i, j + 1)]
 
     def on_arc(i, j):
@@ -803,7 +806,10 @@ def regularize(path):
             visit(child, (1, 0, 0, 1, 0, 0))
     except (Unsupported, ValueError, IndexError):
         return None
-    canvas = tuple(float(v) for v in box.split()[2:]) if box else (width, float(re.match(r"[\d.]+", root.get("height", "1")).group()))
+    if box:
+        canvas = tuple(float(v) for v in box.split()[2:])
+    else:
+        canvas = (width, float(re.match(r"[\d.]+", root.get("height", "1")).group()))
     rewrites = [(element, [s for s in subpaths if len(s) >= 2]) for element, subpaths in rewrites]
     shapes = {}
 
