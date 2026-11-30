@@ -38,7 +38,7 @@ def color_labels(image, budget):
     return image.quantize(colors=budget, method=Image.Quantize.FASTOCTREE)
 
 
-def smooth_palette(labels, destination, preset, reach):
+def smooth_palette(labels, destination, preset, reach, overlap=1):
     from io import BytesIO
     from PIL import Image
 
@@ -49,6 +49,7 @@ def smooth_palette(labels, destination, preset, reach):
                       viewBox=f"0 0 {width} {height}")
     palette = labels.getpalette("RGBA")
     order = [index for _, index in sorted(labels.getcolors(), reverse=True)]
+    indices = Image.frombytes("L", labels.size, labels.tobytes())
     for position, index in enumerate(order):
         r, g, b, alpha = palette[4 * index:4 * index + 4]
         if not alpha:
@@ -64,6 +65,15 @@ def smooth_palette(labels, destination, preset, reach):
             above = np.isin(indices, [i for i in order[position + 1:] if palette[4 * i + 3] == 255])
             near = cv2.dilate(own.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1,) * 2))
             mask = Image.fromarray(np.where(own | (above & near.astype(bool)), 0, 255).astype(np.uint8))
+        elif overlap:
+            # Without OpenCV (the unrepaired modes run under a tighter memory cap): grow the layer by
+            # `overlap` pixels under the opaque layers above it, so Potrace's smoothing leaves no seams.
+            from PIL import ImageChops, ImageFilter
+            upper = {i for i in order[position + 1:] if palette[4 * i + 3] == 255}
+            own = indices.point([255 if i == index else 0 for i in range(256)])
+            above = indices.point([255 if i in upper else 0 for i in range(256)])
+            near = own.filter(ImageFilter.MaxFilter(2 * overlap + 1))
+            mask = ImageChops.invert(ImageChops.lighter(own, ImageChops.darker(above, near)))
         else:
             mask = labels.copy()
             mask.putpalette([v for i in range(256) for v in ([0] * 3 if i == index else [255] * 3)])
@@ -311,7 +321,7 @@ def convert(directory, color, preset, repair="off", engine="vtracer"):
     if engine == "palette":
         palette_svg(rgba, svg, binary, preset, reach=2 * scale if repair == "restore" else 0)
     else:
-        trace(rgba, preview, svg, binary, preset, scale)
+        scale = trace(rgba, preview, svg, binary, preset, scale)
     if scale > 1:
         fit_svg(svg, *display)
     if repair == "restore" and not binary and svg.stat().st_size < 1024**2:
@@ -323,8 +333,8 @@ def convert(directory, color, preset, repair="off", engine="vtracer"):
 
 
 def trace(rgba, preview, svg, binary, preset, scale):
+    """Trace with VTracer; return the scale of the traced image relative to `rgba`'s display size."""
     from PIL import Image
-    import vtracer
 
     if binary:
         white = Image.new("RGBA", rgba.size, "white")
@@ -334,15 +344,78 @@ def trace(rgba, preview, svg, binary, preset, scale):
         mask.save(preview)
     precision, speckle, difference = {"シンプル": (5, 8, 16), "標準": (7, 4, 6), "高精細": (8, 1, 2)}[preset]
     if scale > 1:
-        # Restored colors are exact, so keep every layer and scale the speck size to the new resolution.
-        precision, speckle, difference = 8, speckle * scale, 1
+        # Restored colors are exact, so keep every layer. Half the speck size scaled to the new
+        # resolution still removes specks but keeps the strokes of small text.
+        vtrace(preview, svg, binary, 8, max(1, speckle * scale // 2), 1, scale)
+        return scale
+    traced = trace_at_best_size(rgba, preview, svg, binary, preset, precision, speckle, difference)
+    budget = {"シンプル": 16, "標準": 64, "高精細": 128}[preset]
+    if binary or rgba.getcolors(budget) is not None:
+        return traced
+    # Photos and gradients: below full color precision VTracer chains smooth color steps into one
+    # region (a photo became a single flat color), and at full precision it keeps every speck of noise.
+    # Reduced to the palette the Potrace fallback uses, they trace as bands of color instead; logos
+    # traced better without it in bench/restore_bench.py, so keep the clearly closer of the two.
+    reduced = color_labels(rgba, budget).convert("RGBA")
+    reduced_path = preview.with_name("reduced.png")
+    reduced.save(reduced_path)
+    other = svg.with_name("reduced.svg")
+    banded = trace_at_best_size(reduced, reduced_path, other, binary, preset, 8, speckle, 1)
+    if banded and (not traced or error(other, rgba) < 0.7 * error(svg, rgba)):
+        other.replace(svg)
+        return banded
+    if not traced:
+        raise OSError(errno.EFBIG, "SVG output limit")
+    return traced
+
+
+def trace_at_best_size(rgba, preview, svg, binary, preset, precision, speckle, difference):
+    """Trace at twice the size when it fits, else at the original size; 0 if neither fits the limit."""
+    from PIL import Image
+
+    attempts = []
+    if not binary and 2 * max(rgba.size) <= trace_edge(preset):
+        # VTracer drops strokes about one pixel wide, such as small text and thin lines, whatever its
+        # speckle filter; at twice the size it keeps them. Nearest-neighbor upscaling leaves the colors
+        # as they were. The SVG grows about threefold, so fall back to the original size at the limit.
+        doubled = preview.with_name(preview.stem + "-2x.png")
+        rgba.resize((rgba.width * 2, rgba.height * 2), Image.Resampling.NEAREST).save(doubled)
+        attempts.append((doubled, speckle * 2, 2))
+    attempts.append((preview, speckle, 1))
+    for image, speck, scale in attempts:
+        try:
+            vtrace(image, svg, binary, precision, speck, difference, scale)
+            return scale
+        except OSError as error:
+            if error.errno != errno.EFBIG:
+                raise
+            svg.unlink(missing_ok=True)
+    return 0
+
+
+def error(svg, rgba):
+    """Mean squared error of an SVG rendered at the size of `rgba`, both over white."""
+    import numpy as np
+    import resvg_py
+    from io import BytesIO
+    from PIL import Image
+
+    png = resvg_py.svg_to_bytes(svg_path=str(svg), width=rgba.width, height=rgba.height, background="#ffffff")
+    white = Image.new("RGBA", rgba.size, "white")
+    white.alpha_composite(rgba)
+    drawn = np.asarray(Image.open(BytesIO(bytes(png))).convert("RGB"), np.float32)
+    return float(((drawn - np.asarray(white.convert("RGB"), np.float32)) ** 2).mean())
+
+
+def vtrace(image, svg, binary, precision, speckle, difference, scale):
+    import vtracer
+
     # Longer minimum segments smooth the upscaled outline and shrink the SVG without moving edges.
-    length = min(10, 2 + 2 * scale)
     try:
-        vtracer.convert_image_to_svg_py(str(preview), str(svg),
+        vtracer.convert_image_to_svg_py(str(image), str(svg),
                                         colormode="binary" if binary else "color",
                                         color_precision=precision, filter_speckle=speckle,
-                                        layer_difference=difference, length_threshold=length)
+                                        layer_difference=difference, length_threshold=min(10, 2 + 2 * scale))
     finally:
         if svg.exists() and svg.stat().st_size >= MAX_OUTPUT:
             raise OSError(errno.EFBIG, "SVG output limit")
