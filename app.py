@@ -109,6 +109,10 @@ def convert(upload, color, preset, repair, zoom, options):
 
 
 st.set_page_config(page_title="PNG → SVG")
+if st.query_params.get("diagnose") == "vtracer":
+    import diagnose
+    st.code(diagnose.main())
+    st.stop()
 st.title("PNG → SVG")
 st.write("ロゴやイラストの輪郭をトレースし、拡大できるSVGに変換します。"
          "小さい画像や圧縮で荒れた画像は、輪郭を整えたSVGと高解像度PNGとして修復できます。")
