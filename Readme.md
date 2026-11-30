@@ -105,7 +105,7 @@ SVGは最後に `compact.py` で小さくします。VTracerが直線を3次曲�
 | ロゴ・図形を復元（Potrace、形の補正なし） | 27.09 dB | 1.38% | 13.82% | 0.180 | 907 | 6.1 KiB |
 | ロゴ・図形を復元（Potrace） | 27.01 dB | 1.38% | 12.53% | 0.178 | 561 | 4.8 KiB |
 
-Community CloudではVTracerが停止するため、Potraceの行が実際の結果に相当します。Potraceでは形の補正でPSNRが0.08 dB下がりますが、角の誤りと座標点は減ります。
+Community CloudでVTracerが停止して代替変換になった場合は、Potraceの行が結果に相当します。Potraceでは形の補正でPSNRが0.08 dB下がりますが、角の誤りと座標点は減ります。
 
 以前の版（SVGの縮小、小さい文字・中間色の扱いの変更前）との比較です。
 
@@ -158,7 +158,7 @@ Community CloudではVTracerが停止するため、Potraceの行が実際の結
 
 グラデーションを含む画像の「ロゴ・図形を復元」は、グラデーションで塗るようにしてPotraceで29.41 dBから30.18 dB、VTracerで25.65 dBから26.48 dBになりました。192 pxのJPEGを単純に拡大した場合は21.89 dB、写真風のJPEGでは32.46 dBです。図形の多い小さな画像は色の取り違えが残り、写真は単純な拡大に及ばないため、写真のベクター化には向きません。
 
-Community Cloudと同じ1 CPU・690 MiBのDocker（linux/amd64、変換ワーカーのメモリ上限込み）で、6種類の画像×10通りの設定（線画・色数の上限・背景の透明化を含む）×2つの経路の120件を変換し、すべて成功しました。最長は8.6秒（写真風の画像の線画）です。
+Community Cloudと同じ1 CPU・690 MiBのDocker（linux/amd64、変換ワーカーのメモリ上限込み）で、6種類の画像×10通りの設定（線画・色数の上限・背景の透明化を含む）×2つの経路の120件を変換し、すべて成功しました。最長は8.6秒（写真風の画像の線画）です。公開版と同じPython 3.14（python:3.14-slim）でも120件すべて成功し、最長は10.4秒でした。
 
 ## Community Cloudでの画像サイズと制限
 
@@ -176,7 +176,7 @@ Linux amd64、Python 3.12、コンテナ上限1 CPU・690 MiBで、白地に単�
 
 ## Community Cloudへのデプロイ
 
-GitHubリポジトリのブランチに `main`、エントリーポイントに `app.py`、Advanced settingsのPythonに `3.12` を指定します。`requirements.txt` はリポジトリ直下に置きます。修復にはOpenCV（`opencv-python-headless`）、PNGの再描画にはresvg（`resvg-py`）を使用します。どちらもシステムライブラリを必要としません。変換処理では標準ライブラリの `resource` を使用するため、実行環境はLinuxまたはmacOSを使用してください。
+GitHubリポジトリのブランチに `main`、エントリーポイントに `app.py`、Advanced settingsのPythonに `3.12` を指定します。2026年11月時点の公開版はPython 3.14で動作しており、この環境ではVTracer 0.6.15をキーワード引数で呼ぶとセグメンテーション違反（シグナル11）で停止しました。`trace.py` は位置引数で呼び出すため、Python 3.12・3.14のどちらでも同じSVGを出力します。`requirements.txt` はリポジトリ直下に置きます。修復にはOpenCV（`opencv-python-headless`）、PNGの再描画にはresvg（`resvg-py`）を使用します。どちらもシステムライブラリを必要としません。変換処理では標準ライブラリの `resource` を使用するため、実行環境はLinuxまたはmacOSを使用してください。
 
 変換ワーカーの仮想メモリ上限は448 MiBです。「ノイズ除去」「ロゴ・図形を復元」「線画」ではOpenCVを読み込むため、「背景を透明にする」ではVTracerがメモリ不足で停止したため、640 MiBにしています。この上限の下ではNumPyの行列計算（BLAS・LAPACK）とOpenCVの楕円当てはめがメモリを確保できずに停止したため、`vector.py` と `gradient.py` の小さな行列計算は自前で計算しています。OpenCVは読み込み時に約380 MiBのアドレス空間を確保しますが、実際に使うメモリは少量です。Dockerのpython:3.12-slim（1 CPU・690 MiB）で1,024 pxのJPEGを「ロゴ・図形を復元」で変換したところ、Linux arm64で確保したアドレス空間は最大486 MiB、実使用メモリは最大140 MiBでした。4倍（4,096 px）のPNG書き出しの実使用メモリは最大148 MiBです。
 

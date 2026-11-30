@@ -615,11 +615,13 @@ def vtrace(image, svg, binary, precision, speckle, difference, scale):
     import vtracer
 
     # Longer minimum segments smooth the upscaled outline and shrink the SVG without moving edges.
+    # Positional arguments: VTracer 0.6.15 on Python 3.14 (Community Cloud) crashes with a segmentation
+    # fault when given keyword arguments. None keeps a default: hierarchical, mode, corner_threshold,
+    # max_iterations, splice_threshold and path_precision.
     try:
-        vtracer.convert_image_to_svg_py(str(image), str(svg),
-                                        colormode="binary" if binary else "color",
-                                        color_precision=precision, filter_speckle=speckle,
-                                        layer_difference=difference, length_threshold=min(10, 2 + 2 * scale))
+        vtracer.convert_image_to_svg_py(str(image), str(svg), "binary" if binary else "color", None, None,
+                                        speckle, precision, difference, None, float(min(10, 2 + 2 * scale)),
+                                        None, None, None)
     finally:
         if svg.exists() and svg.stat().st_size >= MAX_OUTPUT:
             raise OSError(errno.EFBIG, "SVG output limit")
