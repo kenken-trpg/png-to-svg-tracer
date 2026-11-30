@@ -2,6 +2,8 @@
 
 PNG・JPEGのロゴやイラストを、拡大表示できるSVGに変換する日本語のStreamlitアプリです。VTracerが画像の輪郭をパスに変換します。小さい画像や圧縮で荒れた画像は、色と輪郭を推定し直してから変換し、SVGを高解像度PNGに再描画して保存できます。
 
+公開版（Streamlit Community Cloud）: https://png-to-svg-tracer-hwvhfcxrbqgg5clcusx4s4.streamlit.app/
+
 ## ローカルで起動する
 
 Python 3.12で動作を確認しています。リポジトリをクローンしたら、そのディレクトリで次のコマンドを実行します（macOS / Linux）。
