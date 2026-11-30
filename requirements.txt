@@ -1,3 +1,5 @@
 streamlit==1.67.0
 Pillow==13.0.0
 vtracer==0.6.15
+opencv-python-headless==5.1.0.95
+resvg-py==0.5.0

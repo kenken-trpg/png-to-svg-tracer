@@ -1,12 +1,19 @@
-from pathlib import Path
-import errno
-import resource
-import shutil
-import subprocess
-from xml.etree import ElementTree as ET
-import sys
+import os
 
-from limits import MAX_OUTPUT, MAX_PIXELS, MAX_UPLOAD, palette_edge, trace_edge
+# One thread per library: OpenBLAS (numpy) reserves buffers for every CPU it sees, which
+# exceeds the worker's address-space cap on hosts that report more CPUs than the container gets.
+for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):
+    os.environ.setdefault(variable, "1")
+
+from pathlib import Path  # noqa: E402
+import errno  # noqa: E402
+import resource  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+from xml.etree import ElementTree as ET  # noqa: E402
+import sys  # noqa: E402
+
+from limits import MAX_OUTPUT, MAX_PIXELS, MAX_RENDER, MAX_UPLOAD, palette_edge, trace_edge  # noqa: E402
 
 
 def cap(kind, maximum):
@@ -97,52 +104,254 @@ def palette_svg(image, destination, binary, preset):
         svg.write("</svg>")
 
 
-def convert(directory, color, preset, engine="vtracer"):
+def denoise(image):
+    """Suppress compression noise and specks while keeping color edges sharp."""
+    import cv2
+    import numpy as np
     from PIL import Image
+
+    pixels = np.asarray(image)
+    alpha = pixels[..., 3:].astype(np.float32) / 255
+    # Filter premultiplied color so hidden RGB under transparent pixels cannot bleed into edges.
+    rgb = np.ascontiguousarray((pixels[..., :3] * alpha).round().astype(np.uint8))
+    rgb = cv2.bilateralFilter(rgb, 7, 30, 5)
+    covered = cv2.medianBlur(np.ascontiguousarray(pixels[..., 3]), 3)
+    opacity = np.maximum(covered[..., None].astype(np.float32) / 255, 1e-6)
+    rgb = (rgb / opacity).clip(0, 255).round().astype(np.uint8)
+    return Image.fromarray(np.dstack([rgb, covered]), "RGBA")
+
+
+def palette_centers(samples, preset):
+    """Find the flat colors of the artwork, leaving out antialiasing blends between them."""
+    import cv2
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    fit = samples[rng.choice(len(samples), 40000, replace=False)] if len(samples) > 40000 else samples
+    k = min({"シンプル": 8, "標準": 16, "高精細": 32}[preset], len(np.unique(fit, axis=0)))
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+    cv2.setRNGSeed(0)
+    _, labels, centers = cv2.kmeans(fit, k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+    counts = np.bincount(labels.ravel(), minlength=k).astype(np.float64)
+    centers = centers.astype(np.float64)
+    merge = {"シンプル": 40, "標準": 28, "高精細": 18}[preset]
+    while len(centers) > 1:
+        distance = np.linalg.norm(centers[:, None] - centers[None], axis=-1) + np.eye(len(centers)) * 1e9
+        a, b = np.unravel_index(distance.argmin(), distance.shape)
+        if distance[a, b] >= merge:
+            break
+        centers[a] = (centers[a] * counts[a] + centers[b] * counts[b]) / (counts[a] + counts[b])
+        counts[a] += counts[b]
+        centers, counts = np.delete(centers, b, 0), np.delete(counts, b)
+    return centers[counts > 0]
+
+
+def nearest_center(pixels, centers):
+    import numpy as np
+
+    best = np.full(pixels.shape[:2], np.inf, np.float32)
+    index = np.zeros(pixels.shape[:2], np.uint8)
+    for i, center in enumerate(centers.astype(np.float32)):
+        distance = ((pixels - center) ** 2).sum(-1)
+        closer = distance < best
+        best[closer], index[closer] = distance[closer], i
+    return index
+
+
+def drop_blends(pixels, centers):
+    """Remove clusters that only form thin strips colored between two other clusters."""
+    import cv2
+    import numpy as np
+
+    index = nearest_center(pixels, centers)
+    keep = []
+    for i, center in enumerate(centers):
+        region = (index == i).astype(np.uint8)
+        interior = cv2.erode(region, np.ones((3, 3), np.uint8)).sum() / max(region.sum(), 1)
+        between = False
+        for a in range(len(centers)):
+            for b in range(a + 1, len(centers)):
+                if i in (a, b):
+                    continue
+                span = centers[b] - centers[a]
+                t = np.dot(center - centers[a], span) / max(np.dot(span, span), 1e-9)
+                between |= 0.1 < t < 0.9 and np.linalg.norm(centers[a] + t * span - center) < 24
+        keep.append(interior >= 0.25 or not between)
+    return centers[np.array(keep)] if any(keep) else centers
+
+
+def drop_fringes(index, count, scale):
+    """Refill bands thinner than one source pixel from the colors around them."""
+    import cv2
+    import numpy as np
+
+    width = max(2, scale - 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
+    unknown = np.zeros(index.shape, bool)
+    for i in range(count):
+        region = (index == i).astype(np.uint8)
+        unknown |= (region & ~cv2.morphologyEx(region, cv2.MORPH_OPEN, kernel)).astype(bool)
+    window = (scale + 1) | 1
+    for _ in range(8):
+        if not unknown.any():
+            break
+        votes = np.zeros(index.shape, np.float32)
+        winner = index.copy()
+        for i in range(count):
+            share = cv2.boxFilter(((index == i) & ~unknown).astype(np.float32), -1, (window, window), normalize=False)
+            more = unknown & (share > votes)
+            winner[more], votes[more] = i, share[more]
+        index, unknown = winner, unknown & (votes == 0)
+    return index
+
+
+def smooth_labels(index, count, scale):
+    """Round off pixel stair-steps by letting each pixel take the locally dominant color."""
+    import cv2
+    import numpy as np
+
+    sigma = 0.5 * scale
+    best = np.zeros(index.shape, np.float32)
+    winner = index.copy()
+    for i in range(count):
+        share = cv2.GaussianBlur((index == i).astype(np.float32), (0, 0), sigma)
+        more = share > best
+        winner[more], best[more] = i, share[more]
+    return winner
+
+
+def restore(image, binary, preset, target):
+    """Rebuild flat colors and sub-pixel edges of antialiased artwork at a higher resolution."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    scale = max(1, min(4, target // max(image.size)))
+    size = (image.width * scale, image.height * scale)
+    if binary:
+        white = Image.new("RGBA", image.size, "white")
+        white.alpha_composite(image)
+        gray = cv2.resize(np.asarray(white.convert("L")), size, interpolation=cv2.INTER_CUBIC)
+        _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return Image.fromarray(ink).convert("RGBA"), scale
+    pixels = np.asarray(image).astype(np.float32)
+    # Premultiplied RGBA blends linearly toward transparency, so edges to the background resolve too.
+    pixels[..., :3] *= pixels[..., 3:] / 255
+    pixels[..., :3] = cv2.bilateralFilter(pixels[..., :3], 5, 40, 3)
+    centers = drop_blends(pixels, palette_centers(pixels.reshape(-1, 4), preset))
+    # Flat artwork almost always uses pure white, pure black and full opacity.
+    opaque = centers[:, 3] > 243
+    centers[opaque & (centers[:, :3].min(-1) > 235), :3] = 255
+    centers[opaque & (centers[:, :3].max(-1) < 20), :3] = 0
+    centers[:, 3] = np.where(centers[:, 3] > 243, 255, np.where(centers[:, 3] < 12, 0, centers[:, 3]))
+    index = nearest_center(cv2.resize(pixels, size, interpolation=cv2.INTER_CUBIC), centers)
+    if scale > 1:
+        index = smooth_labels(drop_fringes(index, len(centers), scale), len(centers), scale)
+    colors = np.column_stack([centers[:, :3] * 255 / np.maximum(centers[:, 3:], 1), centers[:, 3]])
+    return Image.fromarray(colors.clip(0, 255).round().astype(np.uint8)[index], "RGBA"), scale
+
+
+def fit_svg(path, width, height):
+    """Show an SVG traced at a higher resolution at the input's size."""
+    import re
+
+    text = path.read_text(encoding="utf-8")
+    tag = re.search(r"<svg\b[^>]*>", text).group()
+    traced = [re.search(rf'\s{name}="([^"]*)"', tag).group(1) for name in ("width", "height")]
+    fitted = re.sub(r'\s(?:width|height|viewBox)="[^"]*"', "", tag)[:-1]
+    fitted += f' width="{width}" height="{height}" viewBox="0 0 {traced[0]} {traced[1]}">'
+    path.write_text(text.replace(tag, fitted, 1), encoding="utf-8")
+
+
+def convert(directory, color, preset, repair="off", engine="vtracer"):
+    from PIL import Image, ImageOps
 
     source = directory / "input.png"
     if source.stat().st_size > MAX_UPLOAD:
         return 2
     try:
-        with Image.open(source, formats=["PNG"]) as image:
+        with Image.open(source, formats=["PNG", "JPEG"]) as image:
             if image.width * image.height > MAX_PIXELS:
                 return 2
+            image = ImageOps.exif_transpose(image)
             edge = trace_edge(preset)
             image.thumbnail((edge, edge))
             rgba = image.convert("RGBA")
             rgba.info.clear()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return 3
+    binary = color == "白黒"
+    display, scale = rgba.size, 1
+    if repair != "off":
+        import cv2
+        cv2.setNumThreads(1)
+    if repair == "denoise":
+        rgba = denoise(rgba)
+    elif repair == "restore":
+        rgba, scale = restore(rgba, binary, preset, palette_edge(preset) if engine == "palette" else trace_edge(preset))
     preview = directory / "preview.png"
     rgba.save(preview)
-    binary = color == "白黒"
+    svg = directory / "output.svg"
     if engine == "palette":
-        palette_svg(rgba, directory / "output.svg", binary, preset)
-        return 0
+        palette_svg(rgba, svg, binary, preset)
+    else:
+        trace(rgba, preview, svg, binary, preset, scale)
+    if scale > 1:
+        fit_svg(svg, *display)
+    return 0
+
+
+def trace(rgba, preview, svg, binary, preset, scale):
+    from PIL import Image
     import vtracer
+
     if binary:
         white = Image.new("RGBA", rgba.size, "white")
         white.alpha_composite(rgba)
         mask = white.convert("L").point(lambda value: 255 if value >= 128 else 0)
-        mask.save(source)
+        preview = preview.with_name("mask.png")
+        mask.save(preview)
     precision, speckle, difference = {"シンプル": (5, 8, 16), "標準": (7, 4, 6), "高精細": (8, 1, 2)}[preset]
-    svg = directory / "output.svg"
+    if scale > 1:
+        # Restored colors are exact, so keep every layer and scale the speck size to the new resolution.
+        precision, speckle, difference = 8, speckle * scale, 1
+    # Longer minimum segments smooth the upscaled outline and shrink the SVG without moving edges.
+    length = min(10, 2 + 2 * scale)
     try:
-        vtracer.convert_image_to_svg_py(str(source if binary else preview), str(svg),
+        vtracer.convert_image_to_svg_py(str(preview), str(svg),
                                         colormode="binary" if binary else "color",
                                         color_precision=precision, filter_speckle=speckle,
-                                        layer_difference=difference)
+                                        layer_difference=difference, length_threshold=length)
     finally:
         if svg.exists() and svg.stat().st_size >= MAX_OUTPUT:
             raise OSError(errno.EFBIG, "SVG output limit")
+
+
+def render(directory, zoom):
+    """Rasterize the SVG at a multiple of its size, keeping the long edge within MAX_RENDER."""
+    import re
+    import resvg_py
+
+    svg = directory / "output.svg"
+    tag = re.search(r"<svg\b[^>]*>", svg.read_text(encoding="utf-8")).group()
+    edge = max(float(re.search(rf'\s{name}="([\d.]+)', tag).group(1)) for name in ("width", "height"))
+    zoom = max(1, min(int(zoom), int(MAX_RENDER // edge)))
+    png = resvg_py.svg_to_bytes(svg_path=str(svg), zoom=zoom, shape_rendering="geometric_precision")
+    (directory / "output.png").write_bytes(png)
     return 0
 
 
 if __name__ == "__main__":
-    cap(resource.RLIMIT_FSIZE, MAX_OUTPUT + 64 * 1024)
+    rendering = sys.argv[2] == "render"
+    cap(resource.RLIMIT_FSIZE, (64 * 1024**2) if rendering else MAX_OUTPUT + 64 * 1024)
     if sys.platform.startswith("linux"):
-        cap(resource.RLIMIT_AS, 448 * 1024**2)
+        # OpenCV and OpenBLAS map about 380 MiB of address space on import while using little of it:
+        # repairing a 1,024 px image peaked at 486 MiB mapped but 140 MiB resident on Linux arm64.
+        repairing = not rendering and len(sys.argv) > 4 and sys.argv[4] != "off"
+        cap(resource.RLIMIT_AS, (640 if repairing else 448) * 1024**2)
     try:
+        if rendering:
+            sys.exit(render(Path(sys.argv[1]), sys.argv[3]))
         sys.exit(convert(Path(sys.argv[1]), *sys.argv[2:]))
     except OSError as error:
         if error.errno == errno.EFBIG:
