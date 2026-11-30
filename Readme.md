@@ -41,6 +41,7 @@ PNG_TRACER_PROFILE=local .venv/bin/streamlit run app.py
 - 隣と30°未満の穏やかな角度でつながり、その隣と合わせて自身より大きな円に乗る直線は、円の一部が平らになったものとみなして曲線に戻します。角丸の四角形の辺は角を含めると1つの円に乗らないため、直線のまま残ります。
 - 水平・垂直・45°から1.5°以内の直線はその角度にそろえます。
 - 角のない輪郭で円に当てはまるものは円にします。
+- 他の図形に一部を隠された円のように、輪郭の半周以上が1つの円に乗り、残りが他の図形との境目や画像の端になっている場合は、輪郭全体から求めた円で円周の部分を描き直します。隠れた部分がすべて上に重なる図形の下にあるときは、円全体を描きます。JPEGで生じた円周の凹凸や小さな平らな部分がなくなります。
 - 色の層は、上に重なる色の下へ少し（元画像の約2画素）広げて重ね、境目の隙間を防ぎます。
 
 ### 修復の評価
@@ -50,7 +51,10 @@ PNG_TRACER_PROFILE=local .venv/bin/streamlit run app.py
 ```sh
 .venv/bin/python bench/restore_bench.py --cases 16 --preset シンプル 標準 高精細 --denoise off denoise restore
 .venv/bin/python bench/restore_bench.py --kind lineart --cases 12 --denoise off restore
+.venv/bin/python bench/restore_bench.py --cases 16 --denoise restore --only blob
 ```
+
+`--only circle`・`rect`・`polygon`・`blob` を指定すると、その種類の塗りの図形だけを描きます。円の補正が円以外の曲線（`blob`：不定形の図形）を崩していないかの確認に使います。
 
 128・192 pxに劣化させた16件（カラー・標準）での結果です。
 
@@ -67,9 +71,9 @@ PNG_TRACER_PROFILE=local .venv/bin/streamlit run app.py
 | bicubic拡大（参考） | 26.19 dB | 1.83% | 17.35% | 0.293 | － | － |
 | 修復しない | 23.35 dB | 2.50% | 20.32% | 0.425 | 10,297 | 227 KiB |
 | ロゴ・図形を復元（形の補正なし） | 27.10 dB | 1.44% | 12.78% | 0.179 | 1,097 | 27 KiB |
-| ロゴ・図形を復元 | 27.14 dB | 1.42% | 11.38% | 0.176 | 514 | 7 KiB |
+| ロゴ・図形を復元 | 27.14 dB | 1.43% | 11.39% | 0.176 | 505 | 7 KiB |
 | ロゴ・図形を復元（Potrace、形の補正なし） | 25.99 dB | 1.53% | 16.40% | 0.227 | 1,230 | 10 KiB |
-| ロゴ・図形を復元（Potrace） | 26.35 dB | 1.47% | 13.96% | 0.203 | 732 | 11 KiB |
+| ロゴ・図形を復元（Potrace） | 26.37 dB | 1.46% | 13.96% | 0.202 | 718 | 10 KiB |
 
 Community CloudではVTracerが停止するため、Potraceの行が実際の結果に相当します。白黒の線画12件では、誤り画素率が「修復しない」の4.74%から「ロゴ・図形を復元」で2.35%（Potraceでは2.25%）になりました（bicubic拡大は5.81%）。
 

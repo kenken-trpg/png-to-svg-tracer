@@ -2,7 +2,9 @@
 
 Straight runs become least-squares lines that meet at sharp corners, lines within
 1.5 degrees of 0/45/90 degrees snap to those angles, and outlines that fit a circle
-become one; curves keep the tracer's own segments. Edits stay within a fraction of a source pixel, so the
+become one. An outline that follows one circle over at least half a turn and leaves it only where
+another shape meets it gets exact arcs of that circle, or the whole circle when the rest is covered.
+Other curves keep the tracer's own segments. Edits stay within a fraction of a source pixel, so the
 stacked layers of VTracer and the Potrace fallback still overlap without gaps.
 """
 import cmath
@@ -15,6 +17,9 @@ NS = "http://www.w3.org/2000/svg"
 # Looser fits (0.3 RMS, 1.0 worst) simplified more but moved Potrace's accurate outlines off the truth.
 TOLERANCE, WORST = 0.2, 0.6    # RMS and largest scatter allowed around a straight edge
 CIRCLE_WORST, CIRCLE_RMS = 0.6, 0.25
+# An outline that leaves its circle only where something covers it or cuts it off: the slack allows a few
+# bumps of the tracer on the visible arcs, and at most LOOSE_SHARE of the outline may use it.
+HIDDEN_SLACK, LOOSE_SHARE = 1.0, 0.05
 # Random-angle test shapes lost accuracy when snapping 3 degrees; 1.5 only catches edges drawn on axis.
 SNAP = math.radians(1.5)
 KAPPA = 0.5522847498
@@ -327,8 +332,175 @@ def keep_curves_round(pieces, points, unit):
     return merged
 
 
-def regular_subpath(segments, unit, stats):
-    points, where = dense(segments, unit)
+def winding(point, polygon):
+    """Winding number of a closed polygon of complex points around `point`."""
+    count = 0
+    for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+        side = ((b - a).conjugate() * (point - a)).imag
+        if a.imag <= point.imag < b.imag and side > 0:
+            count += 1
+        elif b.imag <= point.imag < a.imag and side < 0:
+            count -= 1
+    return count
+
+
+def outline(subpaths, unit):
+    """Sampled polygons with bounding boxes for point-in-shape tests."""
+    result = []
+    for segments in subpaths:
+        polygon = dense(segments, unit)[0]
+        xs, ys = [q.real for q in polygon], [q.imag for q in polygon]
+        result.append(((min(xs), min(ys), max(xs), max(ys)), polygon))
+    return result
+
+
+def covers(shape, point, margin=0):
+    """True when the nonzero fill of a sampled shape contains the point or lies within `margin` of it."""
+    near = [polygon for (x0, y0, x1, y1), polygon in shape
+            if x0 - margin <= point.real <= x1 + margin and y0 - margin <= point.imag <= y1 + margin]
+    if sum(winding(point, polygon) for polygon in near) != 0:
+        return True
+    return margin > 0 and any(distance_to_segment(point, a, b) <= margin
+                              for polygon in near for a, b in zip(polygon, polygon[1:] + polygon[:1]))
+
+
+def partial_circle(points, unit, canvas):
+    """(center, radius, offsets) when most of an outline lies on one circle and the rest leaves it."""
+    fit = fit_circle(points)
+    if fit is None:
+        return None
+    center, radius = fit[0], fit[1]
+    for limit in (0.2 * radius, 0.08 * radius, 2 * unit, CIRCLE_WORST * unit):
+        inliers = [p for p in points if abs(abs(p - center) - radius) <= limit]
+        # Half a turn of visible arc is at least 40% of any outline it can belong to here.
+        fit = fit_circle(inliers) if len(inliers) >= max(12, 0.4 * len(points)) else None
+        if fit is None:
+            return None
+        center, radius = fit[0], fit[1]
+    if radius < 4 * unit or radius > max(canvas):
+        return None
+    offsets = [abs(p - center) - radius for p in points]
+    away = sum(abs(o) > HIDDEN_SLACK * unit for o in offsets)
+    loose = sum(CIRCLE_WORST * unit < abs(o) <= HIDDEN_SLACK * unit for o in offsets)
+    # Without a stretch off the circle, regular_subpath decides with its stricter whole-circle test. A few
+    # bumps up to the slack are allowed on the circle, but not a shape that is round only roughly.
+    if away < 4 or loose > LOOSE_SHARE * len(points):
+        return None
+    on = [o for o in offsets if abs(o) <= CIRCLE_WORST * unit]
+    if math.sqrt(sum(o * o for o in on) / len(on)) > CIRCLE_RMS * unit:
+        return None
+    # The arcs on the circle must cover at least half of the turn, in 5-degree bins.
+    turns = {int((cmath.phase(p - center) + math.pi) / math.radians(5)) for p, o in zip(points, offsets)
+             if abs(o) <= CIRCLE_WORST * unit}
+    if len(turns) < 36:
+        return None
+    return center, radius, offsets
+
+
+def hidden(points, unit, above, canvas, center, offsets):
+    """True when the gap between the outline and its circle is under shapes drawn above, or off the canvas.
+
+    Drawing the whole circle then changes the visible outline by no more than the slack, and removes the
+    facets and bumps the tracer leaves along a curve that ends at an occluding edge."""
+    reach = max(map(abs, offsets)) + unit
+    x0, y0, x1, y1 = (center.real - abs(center - points[0]) - reach, center.imag - abs(center - points[0]) - reach,
+                      center.real + abs(center - points[0]) + reach, center.imag + abs(center - points[0]) + reach)
+    above = [[entry for entry in shape if entry[0][0] <= x1 and entry[0][2] >= x0 and entry[0][1] <= y1 and entry[0][3] >= y0]
+             for shape in above]
+    above = [shape for shape in above if shape]
+    # The farthest points are the likeliest to be uncovered, so test them first.
+    for o, p in sorted(zip(offsets, points), key=lambda pair: -abs(pair[0])):
+        if abs(o) <= HIDDEN_SLACK * unit:
+            break
+        direction = (p - center) / abs(p - center)
+        steps = max(1, math.ceil((abs(o) - 0.5 * unit) / (0.5 * unit)))
+        for k in range(steps + 1):
+            q = p - direction * math.copysign(min(k * 0.5 * unit, abs(o) - 0.5 * unit), o)
+            if (0 <= q.real <= canvas[0] and 0 <= q.imag <= canvas[1]
+                    and not any(covers(shape, q, unit) for shape in above)):
+                return False
+    return True
+
+
+def arc(center, radius, start, sweep):
+    """Cubic Bezier arcs of at most 90 degrees from angle `start` through `sweep` radians."""
+    count = max(1, math.ceil(abs(sweep) / (math.pi / 2) - 1e-9))
+    step = sweep / count
+    k = 4 / 3 * math.tan(step / 4)
+    result = []
+    for n in range(count):
+        p = center + radius * cmath.exp(1j * (start + n * step))
+        q = center + radius * cmath.exp(1j * (start + (n + 1) * step))
+        result.append(("C", p, p + k * 1j * (p - center), q - k * 1j * (q - center), q))
+    return result
+
+
+def splice_arcs(segments, points, where, center, radius, offsets, unit):
+    """Replace the stretches of an outline that lie on its circle with exact arcs of that circle.
+
+    The circle comes from the whole outline, so a short stretch cannot bend it the way a local fit
+    did (local arcs lost accuracy on blobs and crossed junctions as crescents)."""
+    n = len(points)
+    on = [abs(o) <= CIRCLE_WORST * unit for o in offsets]
+    # Bridge short bumps that stay within the slack.
+    for i in range(n):
+        if not on[i] and abs(offsets[i]) <= HIDDEN_SLACK * unit:
+            gap = 1
+            while gap <= 3 and not on[(i + gap) % n] and abs(offsets[(i + gap) % n]) <= HIDDEN_SLACK * unit:
+                gap += 1
+            if on[(i - 1) % n] and on[(i + gap) % n] and gap <= 3:
+                for g in range(gap):
+                    on[(i + g) % n] = True
+    first = next((i for i in range(n) if not on[i]), None)
+    if first is None:
+        return None
+    runs, i = [], first
+    while i < first + n:
+        j = i
+        while j + 1 < first + n and on[(j + 1) % n] == on[i % n]:
+            j += 1
+        runs.append([on[i % n], i, j])
+        i = j + 1
+    # Arcs too short to matter stay as traced.
+    for run in runs:
+        if run[0]:
+            sweep = sum(cmath.phase((points[(k + 1) % n] - center) / (points[k % n] - center)) for k in range(run[1], run[2]))
+            if abs(sweep) < math.radians(15) or run[2] - run[1] < 6:
+                run[0] = False
+            run.append(sweep)
+    if not any(run[0] for run in runs):
+        return None
+    merged = []
+    for run in runs:
+        if merged and not run[0] and not merged[-1][0]:
+            merged[-1][2] = run[2]
+        else:
+            merged.append(run)
+    arcs, ends = {}, {}
+    for k, run in enumerate(merged):
+        if run[0]:
+            arcs[k] = arc(center, radius, cmath.phase(points[run[1] % n] - center), run[3])
+            ends[run[1]], ends[run[2]] = arcs[k][0][1], arcs[k][-1][4]
+    output = []
+    for k, run in enumerate(merged):
+        if run[0]:
+            output.extend(arcs[k])
+            continue
+        # The traced stretch runs from the end of the previous arc to the start of the next one.
+        before, after = merged[k - 1], merged[(k + 1) % len(merged)]
+        a = before[2] if before[0] else run[1]
+        b = after[1] if after[0] else run[2] + 1
+        piece = stretch(segments, where, a, b if b > a else b + n)
+        if before[0]:
+            piece[0] = move_start(piece[0], ends[a])
+        if after[0]:
+            piece[-1] = move_end(piece[-1], ends[b])
+        output.extend(piece)
+    return output
+
+
+def regular_subpath(segments, unit, stats, sampled=None):
+    points, where = sampled or dense(segments, unit)
     if len(points) < 12:
         return segments
     whole = fit_circle(points)
@@ -443,7 +615,7 @@ def regularize(path):
     width = float(re.match(r"[\d.]+", root.get("width", "1")).group())
     box = root.get("viewBox")
     unit = float(box.split()[2]) / width if box else 1.0
-    stats = {"circles": 0, "lines": 0, "snapped": 0}
+    stats = {"circles": 0, "hidden": 0, "arcs": 0, "lines": 0, "snapped": 0}
     try:
         rewrites = []
 
@@ -461,8 +633,37 @@ def regularize(path):
             visit(child, (1, 0, 0, 1, 0, 0))
     except (Unsupported, ValueError, IndexError):
         return None
-    for element, subpaths in rewrites:
-        element.set("d", format_path([regular_subpath(s, unit, stats) for s in subpaths if len(s) >= 2]))
+    canvas = tuple(float(v) for v in box.split()[2:]) if box else (width, float(re.match(r"[\d.]+", root.get("height", "1")).group()))
+    rewrites = [(element, [s for s in subpaths if len(s) >= 2]) for element, subpaths in rewrites]
+    shapes = {}
+
+    def shape(index):
+        if index not in shapes:
+            shapes[index] = outline(rewrites[index][1], unit)
+        return shapes[index]
+
+    for index, (element, subpaths) in enumerate(rewrites):
+        result = []
+        for k, segments in enumerate(subpaths):
+            sampled = dense(segments, unit)
+            points = sampled[0]
+            found = len(points) >= 12 and partial_circle(points, unit, canvas)
+            if found:
+                center, radius, offsets = found
+                # Only an outer boundary, not a hole, may become a whole disk.
+                if (not covers(shape(index)[:k] + shape(index)[k + 1:], points[0])
+                        and hidden(points, unit, [shape(i) for i in range(index + 1, len(rewrites))], canvas,
+                                   center, offsets)):
+                    stats["hidden"] += 1
+                    result.append(circle(center, radius, signed_area(points) > 0))
+                    continue
+                spliced = splice_arcs(segments, *sampled, center, radius, offsets, unit)
+                if spliced:
+                    stats["arcs"] += 1
+                    result.append(spliced)
+                    continue
+            result.append(regular_subpath(segments, unit, stats, sampled))
+        element.set("d", format_path(result))
         element.attrib.pop("transform", None)
     for element in root.iter():
         if element is not root:
