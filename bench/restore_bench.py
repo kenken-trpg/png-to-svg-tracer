@@ -50,7 +50,7 @@ def blob(rng, cx, cy, r):
     return f'<path d="{d}Z"'
 
 
-def artwork(rng, kind):
+def artwork(rng, kind, only=None):
     shapes, corners = [], []
     palette = rng.sample(COLORS, 5)
     for _ in range(rng.randint(4, 7)):
@@ -63,6 +63,7 @@ def artwork(rng, kind):
             shapes.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r / 2:.1f}" fill="none" stroke="#111" stroke-width="{width}"/>')
             continue
         shape = rng.choice(["circle", "rect", "polygon", "blob"])
+        shape = only or shape
         fill = f'fill="{rng.choice(palette)}"'
         if shape == "circle":
             shapes.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" {fill}/>')
@@ -160,6 +161,7 @@ def main():
     parser.add_argument("--denoise", nargs="+", default=["off"])
     parser.add_argument("--engine", default="vtracer", choices=["vtracer", "palette"])
     parser.add_argument("--kind", default="color", choices=["color", "lineart"])
+    parser.add_argument("--only", choices=["circle", "rect", "polygon", "blob"], help="draw only this filled shape")
     parser.add_argument("--aliased", action="store_true", help="shrink without antialiasing, like pixel art")
     parser.add_argument("--save", type=Path, help="directory for sample images of the first case")
     args = parser.parse_args()
@@ -167,7 +169,7 @@ def main():
     rng = random.Random(args.seed)
     cases = []
     for i in range(args.cases):
-        svg, palette, corners = artwork(rng, args.kind)
+        svg, palette, corners = artwork(rng, args.kind, args.only)
         truth = render(svg)
         edge = args.edge[i % len(args.edge)]
         cases.append((truth, palette, corners, edge, degrade(truth, rng, edge, args.aliased)))
@@ -189,7 +191,7 @@ def main():
                     output.save(args.save / f"restored-{preset}-{denoise}.png")
             rows.append((preset, denoise, results))
 
-    print(f"{args.cases} {args.kind}{' aliased' if args.aliased else ''} cases, input edge {args.edge}, engine {args.engine}")
+    print(f"{args.cases} {args.only or args.kind}{' aliased' if args.aliased else ''} cases, input edge {args.edge}, engine {args.engine}")
     print(f"{'preset':8} {'denoise':8} {'psnr':>7} {'wrong%':>7} {'corner%':>8} {'dev':>6} {'pts':>7} {'kib':>7}")
     for preset, denoise, results in rows:
         psnr, wrong, corner, dev, pts, kib = (float(np.nanmean(column)) if not np.isnan(column).all() else float("nan")
