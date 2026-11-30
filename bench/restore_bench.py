@@ -67,6 +67,13 @@ def artwork(rng, kind, only=None):
         fill = f'fill="{rng.choice(palette)}"'
         if shape == "circle":
             shapes.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" {fill}/>')
+        elif shape == "ellipse":
+            shapes.append(f'<ellipse cx="{cx:.1f}" cy="{cy:.1f}" rx="{r:.1f}" ry="{r * rng.uniform(0.4, 0.8):.1f}" '
+                          f'transform="rotate({rng.uniform(-90, 90):.1f} {cx:.1f} {cy:.1f})" {fill}/>')
+        elif shape == "roundrect":
+            angle = rng.uniform(-30, 30)
+            shapes.append(f'<rect x="{cx - r:.1f}" y="{cy - r / 2:.1f}" width="{2 * r:.1f}" height="{r:.1f}" '
+                          f'rx="{r * rng.uniform(0.1, 0.3):.1f}" transform="rotate({angle:.1f} {cx:.1f} {cy:.1f})" {fill}/>')
         elif shape == "rect":
             angle = rng.uniform(-30, 30)
             shapes.append(f'<rect x="{cx - r:.1f}" y="{cy - r / 2:.1f}" width="{2 * r:.1f}" height="{r:.1f}" '
@@ -161,8 +168,10 @@ def main():
     parser.add_argument("--denoise", nargs="+", default=["off"])
     parser.add_argument("--engine", default="vtracer", choices=["vtracer", "palette"])
     parser.add_argument("--kind", default="color", choices=["color", "lineart"])
-    parser.add_argument("--only", choices=["circle", "rect", "polygon", "blob"], help="draw only this filled shape")
+    parser.add_argument("--only", choices=["circle", "rect", "polygon", "blob", "ellipse", "roundrect"],
+                        help="draw only this filled shape")
     parser.add_argument("--aliased", action="store_true", help="shrink without antialiasing, like pixel art")
+    parser.add_argument("--centerline", action="store_true", help="trace line art as strokes (color mode 線画)")
     parser.add_argument("--save", type=Path, help="directory for sample images of the first case")
     args = parser.parse_args()
 
@@ -174,7 +183,7 @@ def main():
         edge = args.edge[i % len(args.edge)]
         cases.append((truth, palette, corners, edge, degrade(truth, rng, edge, args.aliased)))
 
-    color = "白黒" if args.kind == "lineart" else "カラー"
+    color = "線画" if args.centerline else "白黒" if args.kind == "lineart" else "カラー"
     nan = float("nan")
     rows = [("bicubic", "-", [(*score(d.resize(t.size, Image.Resampling.BICUBIC), t, p, c, e), nan, nan)
                               for t, p, c, e, d in cases])]

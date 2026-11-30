@@ -22,7 +22,10 @@ def cap(kind, maximum):
     resource.setrlimit(kind, (limit, limit))
 
 
-def color_labels(image, budget):
+def color_labels(image, budget, clear=False):
+    """Palette image of at most `budget` colors. With `clear`, see-through pixels (the removed paper)
+    get a transparent entry of their own and the colors are chosen from the opaque ones only, so a
+    light shape is not merged into the background."""
     from PIL import Image
 
     # Preserve exact swatches, including opacity, when they fit in the palette.
@@ -35,7 +38,55 @@ def color_labels(image, budget):
         return labels
     if image.getextrema()[3] == (255, 255):
         return image.convert("RGB").quantize(colors=budget, method=Image.Quantize.MEDIANCUT)
+    if clear:
+        import numpy as np
+
+        solid = np.asarray(image.getchannel("A")) >= 128
+        pixels = np.asarray(image.convert("RGB"))
+        if not solid.any():
+            return image.quantize(colors=budget, method=Image.Quantize.FASTOCTREE)
+        # Choose the colors from the opaque pixels alone, then map every pixel to them.
+        swatches = Image.fromarray(np.ascontiguousarray(pixels[solid]).reshape(1, -1, 3))
+        swatches = swatches.quantize(colors=max(1, budget - 1), method=Image.Quantize.MEDIANCUT)
+        labels = Image.fromarray(pixels).quantize(palette=swatches, dither=Image.Dither.NONE)
+        index = np.asarray(labels).copy()
+        palette = labels.getpalette("RGBA")[:4 * (int(index.max()) + 1)]
+        index[~solid] = len(palette) // 4
+        result = Image.fromarray(index.astype(np.uint8), "P")
+        result.putpalette(bytes(palette + [0, 0, 0, 0]), rawmode="RGBA")
+        return result
     return image.quantize(colors=budget, method=Image.Quantize.FASTOCTREE)
+
+
+def merge_specks(labels):
+    """Give pixels that share their color with none of their 8 neighbors the closest neighboring color.
+
+    They are mostly antialiased edge pixels quantized to a blend color, and Potrace would trace each as
+    its own subpath: about 70% of the subpaths of a 64-color palette trace. Strokes one pixel wide keep
+    their pixels, since each has neighbors of its own color along the stroke. The closest color rather
+    than the commonest one keeps small text, whose dark pixels spread over many palette entries.
+    """
+    import numpy as np
+    from PIL import Image
+
+    index = np.asarray(labels)
+    padded = np.pad(index, 1, mode="edge")
+    height, width = index.shape
+    neighbors = np.stack([padded[1 + dy:1 + dy + height, 1 + dx:1 + dx + width]
+                          for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
+    alone = (neighbors != index).all(0)
+    if not alone.any():
+        return labels
+    rows, cols = np.nonzero(alone)
+    around = neighbors[:, rows, cols]
+    colors = np.array(labels.getpalette("RGBA"), np.int32).reshape(-1, 4)
+    colors[:, :3] = colors[:, :3] * colors[:, 3:] // 255
+    distance = ((colors[around] - colors[index[rows, cols]]) ** 2).sum(-1)
+    merged = index.copy()
+    merged[rows, cols] = around[distance.argmin(0), np.arange(len(rows))]
+    result = Image.fromarray(merged, "P")
+    result.putpalette(labels.getpalette("RGBA"), rawmode="RGBA")
+    return result
 
 
 def smooth_palette(labels, destination, preset, reach, overlap=1):
@@ -97,18 +148,19 @@ def smooth_palette(labels, destination, preset, reach, overlap=1):
     ET.ElementTree(root).write(destination, encoding="utf-8")
 
 
-def palette_svg(image, destination, binary, preset, reach=0):
+def palette_svg(image, destination, binary, preset, reach=0, limit=None, clear=False):
     from itertools import groupby
     from PIL import Image
 
     edge = palette_edge(preset)
     image.thumbnail((edge, edge))
-    colors = {"シンプル": 16, "標準": 64, "高精細": 128}[preset]
+    colors = limit or {"シンプル": 16, "標準": 64, "高精細": 128}[preset]
     if binary:
         white = Image.new("RGBA", image.size, "white")
         white.alpha_composite(image)
         image = white.convert("L").point(lambda value: 255 if value >= 128 else 0).convert("RGBA")
-    labels = color_labels(image, 2 if binary else colors)
+    labels = color_labels(image, 2 if binary else colors, clear)
+    labels = merge_specks(labels)
     if shutil.which("potrace"):
         smooth_palette(labels, destination, preset, reach)
         return
@@ -130,6 +182,58 @@ def palette_svg(image, destination, binary, preset, reach=0):
         svg.write("</svg>")
 
 
+def clear_background(image):
+    """Make the paper around the artwork transparent: the commonest border color, where it reaches
+    the border. Edge pixels blended with it keep only their own color, with partial opacity."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter
+
+    pixels = np.asarray(image).astype(np.float32)
+    rgb, alpha = pixels[..., :3], pixels[..., 3]
+    ring = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
+    opaque = np.concatenate([alpha[0], alpha[-1], alpha[:, 0], alpha[:, -1]]) > 0
+    if opaque.mean() < 0.5:
+        return image  # already transparent around the artwork
+    levels, counts = np.unique((ring[opaque] // 16).astype(np.int32), axis=0, return_counts=True)
+    if counts.max() < 0.5 * opaque.sum():
+        return image  # no single paper color
+    paper = np.median(ring[opaque][((ring[opaque] // 16).astype(np.int32) == levels[counts.argmax()]).all(1)], 0)
+    near = Image.fromarray(np.where(np.abs(rgb - paper).max(-1) <= 24, 255, 0).astype(np.uint8))
+    height, width = alpha.shape
+    draw = ImageDraw.Draw(near)
+    for x, y in ([(x, 0) for x in range(width)] + [(x, height - 1) for x in range(width)]
+                 + [(0, y) for y in range(height)] + [(width - 1, y) for y in range(height)]):
+        if near.getpixel((x, y)) == 255:
+            ImageDraw.floodfill(near, (x, y), 128)
+    background = np.asarray(near) == 128
+    if not background.any():
+        return image
+    # Pixels next to the paper blend it with the shape they border. They take that shape's color, found
+    # a few pixels inward, with the opacity that mixes it with the paper into their own color.
+    edge = np.asarray(Image.fromarray(background.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(5))) > 0
+    edge &= ~background
+    source = ~background & ~edge
+    shape = np.where(source[..., None], rgb, 0)
+    known = source.copy()
+    for _ in range(4):
+        pending = edge & ~known
+        if not pending.any():
+            break
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            moved = np.roll(np.roll(known, dy, 0), dx, 1) & pending
+            shape[moved] = np.roll(np.roll(shape, dy, 0), dx, 1)[moved]
+            known |= moved
+            pending &= ~moved
+    blend = edge & known
+    toward = shape[blend] - paper
+    opacity = ((rgb[blend] - paper) * toward).sum(-1) / np.maximum((toward ** 2).sum(-1), 1)
+    out = pixels.copy()
+    out[background, 3] = 0
+    out[blend, :3] = shape[blend]
+    out[blend, 3] = alpha[blend] * opacity.clip(0, 1)
+    return Image.fromarray(out.round().astype(np.uint8), "RGBA")
+
+
 def denoise(image):
     """Suppress compression noise and specks while keeping color edges sharp."""
     import cv2
@@ -147,14 +251,14 @@ def denoise(image):
     return Image.fromarray(np.dstack([rgb, covered]), "RGBA")
 
 
-def palette_centers(samples, preset):
+def palette_centers(samples, preset, limit=None):
     """Find the flat colors of the artwork, leaving out antialiasing blends between them."""
     import cv2
     import numpy as np
 
     rng = np.random.default_rng(0)
     fit = samples[rng.choice(len(samples), 40000, replace=False)] if len(samples) > 40000 else samples
-    k = min({"シンプル": 8, "標準": 16, "高精細": 32}[preset], len(np.unique(fit, axis=0)))
+    k = min(limit or {"シンプル": 8, "標準": 16, "高精細": 32}[preset], len(np.unique(fit, axis=0)))
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
     cv2.setRNGSeed(0)
     _, labels, centers = cv2.kmeans(fit, k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
@@ -207,17 +311,27 @@ def drop_blends(pixels, centers):
 
 
 def drop_fringes(index, count, scale):
-    """Refill bands thinner than one source pixel from the colors around them."""
+    """Refill bands thinner than one source pixel that lie between two other colors.
+
+    Such a band is the blend at the edge between those colors. A thin band with a single other color
+    around it is a stroke, such as a letter of small text on its background, and stays.
+    """
     import cv2
     import numpy as np
 
     width = max(2, scale - 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
+    window = (scale + 1) | 1
+    near = np.ones((window, window), np.uint8)
     unknown = np.zeros(index.shape, bool)
+    others = np.zeros(index.shape, np.uint8)
+    present = [cv2.dilate((index == i).astype(np.uint8), near) for i in range(count)]
+    for i in range(count):
+        others += present[i]
     for i in range(count):
         region = (index == i).astype(np.uint8)
-        unknown |= (region & ~cv2.morphologyEx(region, cv2.MORPH_OPEN, kernel)).astype(bool)
-    window = (scale + 1) | 1
+        thin = (region & ~cv2.morphologyEx(region, cv2.MORPH_OPEN, kernel)).astype(bool)
+        unknown |= thin & (others - present[i] >= 2)
     for _ in range(8):
         if not unknown.any():
             break
@@ -246,7 +360,7 @@ def smooth_labels(index, count, scale):
     return winner
 
 
-def restore(image, binary, preset, target):
+def restore(image, binary, preset, target, limit=None):
     """Rebuild flat colors and sub-pixel edges of antialiased artwork at a higher resolution."""
     import cv2
     import numpy as np
@@ -258,13 +372,18 @@ def restore(image, binary, preset, target):
         white = Image.new("RGBA", image.size, "white")
         white.alpha_composite(image)
         gray = cv2.resize(np.asarray(white.convert("L")), size, interpolation=cv2.INTER_CUBIC)
-        _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        split, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        if (gray > split).any() and (gray <= split).any():
+            # Otsu's split leans toward the paper, which covers most of the image, and thickened
+            # strokes; an edge lies halfway between the ink's and the paper's typical levels.
+            split = (np.median(gray[gray <= split]) + np.median(gray[gray > split])) / 2
+        ink = np.where(gray > split, 255, 0).astype(np.uint8)
         return Image.fromarray(ink).convert("RGBA"), scale
     pixels = np.asarray(image).astype(np.float32)
     # Premultiplied RGBA blends linearly toward transparency, so edges to the background resolve too.
     pixels[..., :3] *= pixels[..., 3:] / 255
     pixels[..., :3] = cv2.bilateralFilter(pixels[..., :3], 5, 40, 3)
-    centers = drop_blends(pixels, palette_centers(pixels.reshape(-1, 4), preset))
+    centers = drop_blends(pixels, palette_centers(pixels.reshape(-1, 4), preset, limit))
     # Flat artwork almost always uses pure white, pure black and full opacity.
     opaque = centers[:, 3] > 243
     centers[opaque & (centers[:, :3].min(-1) > 235), :3] = 255
@@ -274,7 +393,36 @@ def restore(image, binary, preset, target):
     if scale > 1:
         index = smooth_labels(drop_fringes(index, len(centers), scale), len(centers), scale)
     colors = np.column_stack([centers[:, :3] * 255 / np.maximum(centers[:, 3:], 1), centers[:, 3]])
-    return Image.fromarray(colors.clip(0, 255).round().astype(np.uint8)[index], "RGBA"), scale
+    colors = colors.clip(0, 255).round().astype(np.uint8)
+    # Smooth ramps split into bands of flat color are drawn as gradients; the Potrace fallback keeps
+    # up to its palette size of exact colors, so the placeholders stay within it.
+    import gradient
+    upscaled = cv2.resize(pixels, size, interpolation=cv2.INTER_CUBIC)
+    budget = limit or {"シンプル": 16, "標準": 64, "高精細": 128}[preset]
+    index, colors, ramps = gradient.find(index, colors, upscaled[..., :3], scale, limit=budget)
+    restored = Image.fromarray(colors[index], "RGBA")
+    restored.info["ramps"] = (ramps, colors)
+    return restored, scale
+
+
+def snap_fills(svg, image):
+    import re
+
+    colors = image.getcolors(256)
+    if not colors:
+        return
+    palette = [color[:3] for _, color in colors if color[3]]
+    if not palette:
+        return
+
+    def nearest(match):
+        value = match.group(1)
+        rgb = tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+        best = min(palette, key=lambda c: sum((a - b) ** 2 for a, b in zip(c, rgb)))
+        return 'fill="#%02x%02x%02x"' % best
+
+    text = svg.read_text(encoding="utf-8")
+    svg.write_text(re.sub(r'fill="#([0-9a-fA-F]{6})"', nearest, text), encoding="utf-8")
 
 
 def fit_svg(path, width, height):
@@ -289,7 +437,7 @@ def fit_svg(path, width, height):
     path.write_text(text.replace(tag, fitted, 1), encoding="utf-8")
 
 
-def convert(directory, color, preset, repair="off", engine="vtracer"):
+def convert(directory, color, preset, repair="off", engine="vtracer", colors="auto", background="keep"):
     from PIL import Image, ImageOps
 
     source = directory / "input.png"
@@ -306,20 +454,31 @@ def convert(directory, color, preset, repair="off", engine="vtracer"):
             rgba.info.clear()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return 3
-    binary = color == "白黒"
+    binary = color in ("白黒", "線画")
     display, scale = rgba.size, 1
-    if repair != "off":
+    limit = None if binary or colors == "auto" else max(2, min(256, int(colors)))
+    if background == "transparent" and color != "線画":
+        rgba = clear_background(rgba)
+    if repair != "off" or color == "線画":
         import cv2
         cv2.setNumThreads(1)
     if repair == "denoise":
         rgba = denoise(rgba)
-    elif repair == "restore":
-        rgba, scale = restore(rgba, binary, preset, palette_edge(preset) if engine == "palette" else trace_edge(preset))
+    if color == "線画":
+        return strokes(rgba, directory, preset, engine, display)
+    ramps = None
+    if repair == "restore":
+        rgba, scale = restore(rgba, binary, preset, palette_edge(preset) if engine == "palette" else trace_edge(preset),
+                              limit)
+        ramps = rgba.info.pop("ramps", None)
+    elif limit and engine != "palette":
+        rgba = color_labels(rgba, limit, background == "transparent").convert("RGBA")
     preview = directory / "preview.png"
     rgba.save(preview)
     svg = directory / "output.svg"
     if engine == "palette":
-        palette_svg(rgba, svg, binary, preset, reach=2 * scale if repair == "restore" else 0)
+        palette_svg(rgba, svg, binary, preset, reach=2 * scale if repair == "restore" else 0, limit=limit,
+                    clear=background == "transparent")
     else:
         scale = trace(rgba, preview, svg, binary, preset, scale)
     if scale > 1:
@@ -329,6 +488,49 @@ def convert(directory, color, preset, repair="off", engine="vtracer"):
         # Larger SVGs are photo-like detail rather than shapes, and the pure-Python pass gets slow.
         import vector
         vector.regularize(svg)
+    if ramps and ramps[0]:
+        import gradient
+        gradient.apply(svg, *ramps)
+    if limit and not binary and engine != "palette":
+        # VTracer fills a region with the mean of the clusters it merged into it, which strays from the
+        # requested number of colors; put each fill back on the nearest of them.
+        snap_fills(svg, rgba)
+    import compact
+    compact.compact(svg)
+    return 0
+
+
+def strokes(rgba, directory, preset, engine, display):
+    """Line art as centerline strokes; ink they do not explain is traced as filled outlines beneath."""
+    import numpy as np
+    from PIL import Image
+    import centerline
+
+    # Thinning needs sub-pixel edges, so upscale as the restore mode does for black and white.
+    ink_image, scale = restore(rgba, True, preset, palette_edge(preset))
+    ink_image.save(directory / "preview.png")
+    ink = np.asarray(ink_image.convert("L")) < 128
+    paths, leftover = centerline.trace(ink, scale)
+    svg = directory / "output.svg"
+    under = ""
+    if leftover.sum() > 4 * scale * scale:
+        mask = Image.fromarray(np.where(leftover, 0, 255).astype(np.uint8)).convert("RGBA")
+        shapes = directory / "shapes.svg"
+        if engine == "palette":
+            palette_svg(mask, shapes, True, preset)
+        else:
+            mask.save(directory / "shapes.png")
+            vtrace(directory / "shapes.png", shapes, True, 8, max(1, 4 * scale // 2), 1, scale)
+        text = shapes.read_text(encoding="utf-8")
+        start, end = text.index(">", text.index("<svg")) + 1, text.rindex("</svg>")
+        under = text[start:end]
+        # VTracer's binary output draws only the ink; Potrace's draws the paper too, which would hide
+        # nothing here since it lies beneath the strokes.
+    centerline.write_svg(paths, ink.shape[::-1], svg, under=under)
+    if scale > 1:
+        fit_svg(svg, *display)
+    import compact
+    compact.compact(svg)
     return 0
 
 
@@ -378,9 +580,11 @@ def trace_at_best_size(rgba, preview, svg, binary, preset, precision, speckle, d
         # VTracer drops strokes about one pixel wide, such as small text and thin lines, whatever its
         # speckle filter; at twice the size it keeps them. Nearest-neighbor upscaling leaves the colors
         # as they were. The SVG grows about threefold, so fall back to the original size at the limit.
+        # Specks larger than 4 cut small text apart: letters of 10-24 px text kept 93% of their ink at 4
+        # but 85% at 8 (標準) and 29% at 16 (シンプル).
         doubled = preview.with_name(preview.stem + "-2x.png")
         rgba.resize((rgba.width * 2, rgba.height * 2), Image.Resampling.NEAREST).save(doubled)
-        attempts.append((doubled, speckle * 2, 2))
+        attempts.append((doubled, min(4, speckle * 2), 2))
     attempts.append((preview, speckle, 1))
     for image, speck, scale in attempts:
         try:
@@ -441,12 +645,18 @@ if __name__ == "__main__":
     if sys.platform.startswith("linux"):
         # OpenCV and OpenBLAS map about 380 MiB of address space on import while using little of it:
         # repairing a 1,024 px image peaked at 486 MiB mapped but 140 MiB resident on Linux arm64.
-        repairing = not rendering and len(sys.argv) > 4 and sys.argv[4] != "off"
+        # Line art and a transparent background also need more: VTracer ran out at 448 MiB tracing a
+        # 512 px photo with its background cleared.
+        repairing = not rendering and len(sys.argv) > 4 and (sys.argv[4] != "off" or sys.argv[2] == "線画"
+                                                             or "background=transparent" in sys.argv)
         cap(resource.RLIMIT_AS, (640 if repairing else 448) * 1024**2)
     try:
         if rendering:
             sys.exit(render(Path(sys.argv[1]), sys.argv[3]))
-        sys.exit(convert(Path(sys.argv[1]), *sys.argv[2:]))
+        # Positional: color, preset, repair and engine; then options such as colors=8.
+        arguments = sys.argv[2:]
+        options = dict(argument.split("=", 1) for argument in arguments if "=" in argument)
+        sys.exit(convert(Path(sys.argv[1]), *[a for a in arguments if "=" not in a], **options))
     except OSError as error:
         if error.errno == errno.EFBIG:
             sys.exit(4)

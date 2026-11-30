@@ -2,7 +2,7 @@
 
 Straight runs become least-squares lines that meet at sharp corners, lines within
 1.5 degrees of 0/45/90 degrees snap to those angles, and outlines that fit a circle
-become one. An outline that follows one circle over at least half a turn and leaves it only where
+or an ellipse become one. An outline that follows one circle over at least half a turn and leaves it only where
 another shape meets it gets exact arcs of that circle, or the whole circle when the rest is covered.
 Other curves keep the tracer's own segments. Edits stay within a fraction of a source pixel, so the
 stacked layers of VTracer and the Potrace fallback still overlap without gaps.
@@ -17,6 +17,8 @@ NS = "http://www.w3.org/2000/svg"
 # Looser fits (0.3 RMS, 1.0 worst) simplified more but moved Potrace's accurate outlines off the truth.
 TOLERANCE, WORST = 0.2, 0.6    # RMS and largest scatter allowed around a straight edge
 CIRCLE_WORST, CIRCLE_RMS = 0.6, 0.25
+# An ellipse has two more parameters to bend toward a smooth blob: at 0.25 RMS blobs lost 0.05 dB.
+ELLIPSE_RMS = 0.15
 # An outline that leaves its circle only where something covers it or cuts it off: the slack allows a few
 # bumps of the tracer on the visible arcs, and at most LOOSE_SHARE of the outline may use it.
 HIDDEN_SLACK, LOOSE_SHARE = 1.0, 0.05
@@ -191,6 +193,128 @@ def fit_circle(points):
     radius = math.sqrt(max(x[2] + abs(center) ** 2, 0))
     offsets = [abs(p - center) - radius for p in points]
     return center, radius, max(map(abs, offsets)), math.sqrt(sum(o * o for o in offsets) / n)
+
+
+def eigenvectors3(m):
+    """Real eigenvectors of a 3x3 matrix, from the roots of its characteristic cubic."""
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+    # det(m - x I) = -x^3 + p x^2 - q x + r
+    p = a + e + i
+    q = a * e + a * i + e * i - b * d - c * g - f * h
+    r = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    roots = []
+    # Depressed cubic t^3 + P t + Q = 0 with x = t + p / 3.
+    shift = p / 3
+    big_p = q - p * p / 3
+    big_q = -(2 * p ** 3 / 27 - p * q / 3 + r)
+    disc = (big_q / 2) ** 2 + (big_p / 3) ** 3
+    if disc > 0:
+        root = math.sqrt(disc)
+        u = math.copysign(abs(-big_q / 2 + root) ** (1 / 3), -big_q / 2 + root)
+        v = math.copysign(abs(-big_q / 2 - root) ** (1 / 3), -big_q / 2 - root)
+        roots = [u + v + shift]
+    elif big_p < 0:
+        radius = 2 * math.sqrt(-big_p / 3)
+        angle = math.acos(max(-1, min(1, 3 * big_q / (big_p * radius))))
+        roots = [radius * math.cos(angle / 3 - 2 * math.pi * k / 3) + shift for k in range(3)]
+    else:
+        roots = [shift]
+    vectors = []
+    for x in roots:
+        rows = [[a - x, b, c], [d, e - x, f], [g, h, i - x]]
+        best = None
+        for j, k in ((0, 1), (0, 2), (1, 2)):
+            u, w = rows[j], rows[k]
+            cross = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+            norm = math.sqrt(sum(t * t for t in cross))
+            if best is None or norm > best[0]:
+                best = (norm, cross)
+        if best and best[0] > 1e-12:
+            vectors.append([t / best[0] for t in best[1]])
+    return vectors
+
+
+def fit_ellipse(points):
+    """Direct least-squares ellipse (Halir-Flusser): (center, semi-axes a >= b, rotation, worst, RMS)
+    with distances to the curve approximated to first order, or None.
+
+    Written without LAPACK, BLAS or OpenCV: under the worker's address-space cap their buffers failed to
+    allocate, and OpenCV's fitEllipseDirect crashed the worker with a segmentation fault."""
+    import numpy as np
+
+    if len(points) < 6:
+        return None
+    z = np.array(points)
+    mean = z.mean()
+    size = float(np.abs(z - mean).max())
+    if size < 1e-9:
+        return None
+    x, y = ((z - mean) / size).real, ((z - mean) / size).imag
+    d1 = [x * x, x * y, y * y]
+    d2 = [x, y, np.ones_like(x)]
+    dot = lambda u, w: float((u * w).sum())
+    s1 = [[dot(u, w) for w in d1] for u in d1]
+    s2 = [[dot(u, w) for w in d2] for u in d1]
+    s3 = [[dot(u, w) for w in d2] for u in d2]
+
+    def inverse3(m):
+        det = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+               + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+        if abs(det) < 1e-18:
+            return None
+        cof = [[(m[(r + 1) % 3][(c + 1) % 3] * m[(r + 2) % 3][(c + 2) % 3]
+                 - m[(r + 1) % 3][(c + 2) % 3] * m[(r + 2) % 3][(c + 1) % 3]) for c in range(3)] for r in range(3)]
+        return [[cof[c][r] / det for c in range(3)] for r in range(3)]
+
+    mul = lambda p, q: [[sum(p[r][k] * q[k][c] for k in range(3)) for c in range(3)] for r in range(3)]
+    transpose = lambda m: [list(row) for row in zip(*m)]
+    inv = inverse3(s3)
+    if inv is None:
+        return None
+    t = [[-v for v in row] for row in mul(inv, transpose(s2))]
+    m = [[s1[r][c] + sum(s2[r][k] * t[k][c] for k in range(3)) for c in range(3)] for r in range(3)]
+    m = [[v / 2 for v in m[2]], [-v for v in m[1]], [v / 2 for v in m[0]]]
+    candidates = [v for v in eigenvectors3(m) if 4 * v[0] * v[2] - v[1] ** 2 > 0]
+    if not candidates:
+        return None
+    a1 = candidates[0]
+    a, b, c = a1
+    d, e, f = (sum(t[r][k] * a1[k] for k in range(3)) for r in range(3))
+    det = 4 * a * c - b * b
+    if det <= 0:
+        return None
+    cx, cy = (b * e - 2 * c * d) / det, (b * d - 2 * a * e) / det
+    angle = 0.5 * math.atan2(b, a - c)
+    cos, sin = math.cos(angle), math.sin(angle)
+    big_a = a * cos * cos + b * cos * sin + c * sin * sin
+    big_c = a * sin * sin - b * cos * sin + c * cos * cos
+    big_f = a * cx * cx + b * cx * cy + c * cy * cy + d * cx + e * cy + f
+    if big_a * big_f >= 0 or big_c * big_f >= 0:
+        return None
+    rx, ry = math.sqrt(-big_f / big_a) * size, math.sqrt(-big_f / big_c) * size
+    center = mean + complex(cx, cy) * size
+    rotation = cmath.exp(1j * angle)
+    if ry > rx:
+        rx, ry, rotation = ry, rx, rotation * 1j
+    offsets = []
+    for p in points:
+        q = (p - center) / rotation
+        u, w = q.real / rx, q.imag / ry
+        grad = math.hypot(u / rx, w / ry)
+        offsets.append((u * u + w * w - 1) / (2 * grad) if grad > 1e-12 else 0.0)
+    return center, rx, ry, rotation, max(map(abs, offsets)), math.sqrt(sum(o * o for o in offsets) / len(offsets))
+
+
+def ellipse(center, rx, ry, rotation, clockwise):
+    """Four cubic arcs of an ellipse, in the original winding."""
+    sign = 1 if clockwise else -1
+    at = lambda t: center + rotation * complex(rx * math.cos(t), ry * math.sin(t))
+    tangent = lambda t: rotation * complex(-rx * math.sin(t), ry * math.cos(t)) * sign
+    angles = [sign * k * math.pi / 2 for k in range(5)]
+    return [("C", at(t0), at(t0) + KAPPA * tangent(t0), at(t1) - KAPPA * tangent(t1), at(t1))
+            for t0, t1 in zip(angles, angles[1:])]
 
 
 def straight(points, unit):
@@ -400,6 +524,35 @@ def partial_circle(points, unit, canvas):
     return center, radius, offsets
 
 
+def coverage(shapes, box, step, margin):
+    """A test for points of `box` that lie in the nonzero fill of any of the shapes, or within `margin`
+    of it, on a raster of `step`. Testing each point against every edge took 28 s on a large outline."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter
+
+    x0, y0, x1, y1 = box
+    width, height = int((x1 - x0) / step) + 2, int((y1 - y0) / step) + 2
+    covered = np.zeros((height, width), bool)
+    for shape in shapes:
+        # Each subpath adds its winding: +1 inside a counterclockwise one, -1 inside a clockwise one.
+        total = np.zeros((height, width), np.int16)
+        for _, polygon in shape:
+            if len(polygon) < 3:
+                continue
+            mask = Image.new("L", (width, height), 0)
+            ImageDraw.Draw(mask).polygon([((p.real - x0) / step, (p.imag - y0) / step) for p in polygon], fill=1)
+            total += np.asarray(mask, np.int16) * (1 if signed_area(polygon) > 0 else -1)
+        covered |= total != 0
+    reach = 2 * math.ceil(margin / step) + 1
+    grown = Image.fromarray(covered.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(reach))
+    grown = np.asarray(grown) > 0
+
+    def test(point):
+        col, row = round((point.real - x0) / step), round((point.imag - y0) / step)
+        return 0 <= row < height and 0 <= col < width and bool(grown[row, col])
+    return test
+
+
 def hidden(points, unit, above, canvas, center, offsets):
     """True when the gap between the outline and its circle is under shapes drawn above, or off the canvas,
     apart from slivers up to EXPOSED_DEPTH source pixels deep along at most EXPOSED_SHARE of the outline.
@@ -412,6 +565,7 @@ def hidden(points, unit, above, canvas, center, offsets):
     above = [[entry for entry in shape if entry[0][0] <= x1 and entry[0][2] >= x0 and entry[0][1] <= y1 and entry[0][3] >= y0]
              for shape in above]
     above = [shape for shape in above if shape]
+    covered = coverage(above, (x0, y0, x1, y1), 0.5 * unit, unit)
     exposed = 0
     # The farthest points are the likeliest to be uncovered, so test them first.
     for o, p in sorted(zip(offsets, points), key=lambda pair: -abs(pair[0])):
@@ -422,8 +576,7 @@ def hidden(points, unit, above, canvas, center, offsets):
         uncovered = 0
         for k in range(steps + 1):
             q = p - direction * math.copysign(min(k * 0.5 * unit, abs(o) - 0.5 * unit), o)
-            if (0 <= q.real <= canvas[0] and 0 <= q.imag <= canvas[1]
-                    and not any(covers(shape, q, unit) for shape in above)):
+            if 0 <= q.real <= canvas[0] and 0 <= q.imag <= canvas[1] and not covered(q):
                 uncovered += 1
                 if uncovered * 0.5 > EXPOSED_DEPTH:
                     return False
@@ -519,6 +672,12 @@ def regular_subpath(segments, unit, stats, sampled=None):
             and abs(abs(signed_area(points)) / (math.pi * whole[1] ** 2) - 1) < 0.15):
         stats["circles"] += 1
         return circle(whole[0], whole[1], signed_area(points) > 0)
+    oval = fit_ellipse(points)
+    if (oval and oval[2] >= 2 * unit and oval[1] / oval[2] < 8 and oval[4] <= CIRCLE_WORST * unit
+            and oval[5] <= ELLIPSE_RMS * unit
+            and abs(abs(signed_area(points)) / (math.pi * oval[1] * oval[2]) - 1) < 0.15):
+        stats["ellipses"] += 1
+        return ellipse(*oval[:4], signed_area(points) > 0)
     n = len(points)
     vertices = breakpoints(points, 0.8 * unit)
     if len(vertices) < 3:
@@ -626,7 +785,7 @@ def regularize(path):
     width = float(re.match(r"[\d.]+", root.get("width", "1")).group())
     box = root.get("viewBox")
     unit = float(box.split()[2]) / width if box else 1.0
-    stats = {"circles": 0, "hidden": 0, "arcs": 0, "lines": 0, "snapped": 0}
+    stats = {"circles": 0, "ellipses": 0, "hidden": 0, "arcs": 0, "lines": 0, "snapped": 0}
     try:
         rewrites = []
 
