@@ -20,6 +20,9 @@ CIRCLE_WORST, CIRCLE_RMS = 0.6, 0.25
 # An outline that leaves its circle only where something covers it or cuts it off: the slack allows a few
 # bumps of the tracer on the visible arcs, and at most LOOSE_SHARE of the outline may use it.
 HIDDEN_SLACK, LOOSE_SHARE = 1.0, 0.05
+# Where an occluding edge meets the circle at a shallow angle, JPEG smears a sliver of the circle's color
+# past both outlines. Up to this depth along a few rays it may stay uncovered when the whole circle is drawn.
+EXPOSED_DEPTH, EXPOSED_SHARE = 1.0, 0.02
 # Random-angle test shapes lost accuracy when snapping 3 degrees; 1.5 only catches edges drawn on axis.
 SNAP = math.radians(1.5)
 KAPPA = 0.5522847498
@@ -398,7 +401,8 @@ def partial_circle(points, unit, canvas):
 
 
 def hidden(points, unit, above, canvas, center, offsets):
-    """True when the gap between the outline and its circle is under shapes drawn above, or off the canvas.
+    """True when the gap between the outline and its circle is under shapes drawn above, or off the canvas,
+    apart from slivers up to EXPOSED_DEPTH source pixels deep along at most EXPOSED_SHARE of the outline.
 
     Drawing the whole circle then changes the visible outline by no more than the slack, and removes the
     facets and bumps the tracer leaves along a curve that ends at an occluding edge."""
@@ -408,17 +412,24 @@ def hidden(points, unit, above, canvas, center, offsets):
     above = [[entry for entry in shape if entry[0][0] <= x1 and entry[0][2] >= x0 and entry[0][1] <= y1 and entry[0][3] >= y0]
              for shape in above]
     above = [shape for shape in above if shape]
+    exposed = 0
     # The farthest points are the likeliest to be uncovered, so test them first.
     for o, p in sorted(zip(offsets, points), key=lambda pair: -abs(pair[0])):
         if abs(o) <= HIDDEN_SLACK * unit:
             break
         direction = (p - center) / abs(p - center)
         steps = max(1, math.ceil((abs(o) - 0.5 * unit) / (0.5 * unit)))
+        uncovered = 0
         for k in range(steps + 1):
             q = p - direction * math.copysign(min(k * 0.5 * unit, abs(o) - 0.5 * unit), o)
             if (0 <= q.real <= canvas[0] and 0 <= q.imag <= canvas[1]
                     and not any(covers(shape, q, unit) for shape in above)):
-                return False
+                uncovered += 1
+                if uncovered * 0.5 > EXPOSED_DEPTH:
+                    return False
+        exposed += uncovered > 0
+        if exposed > EXPOSED_SHARE * len(points):
+            return False
     return True
 
 
