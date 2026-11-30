@@ -38,27 +38,43 @@ def color_labels(image, budget):
     return image.quantize(colors=budget, method=Image.Quantize.FASTOCTREE)
 
 
-def smooth_palette(labels, destination, preset):
+def smooth_palette(labels, destination, preset, reach):
     from io import BytesIO
+    from PIL import Image
 
     width, height = labels.size
     paths_size = 0
     ET.register_namespace("", "http://www.w3.org/2000/svg")
     root = ET.Element("{http://www.w3.org/2000/svg}svg", width=str(width), height=str(height),
                       viewBox=f"0 0 {width} {height}")
-    for _, index in sorted(labels.getcolors(), reverse=True):
-        rgb = labels.getpalette("RGBA")[4 * index:4 * index + 4]
-        r, g, b, alpha = rgb
+    palette = labels.getpalette("RGBA")
+    order = [index for _, index in sorted(labels.getcolors(), reverse=True)]
+    for position, index in enumerate(order):
+        r, g, b, alpha = palette[4 * index:4 * index + 4]
         if not alpha:
             continue
-        mask = labels.copy()
-        mask.putpalette([v for i in range(256) for v in ([0] * 3 if i == index else [255] * 3)])
-        mask.info.clear()
+        if reach:
+            # Extend each layer up to `reach` pixels under the opaque layers drawn above it, so
+            # neighbors overlap instead of leaving antialiased seams. Reaching only near its own
+            # color keeps its outline off the upper layer's edges, which vector.py then moves.
+            import cv2
+            import numpy as np
+            indices = np.asarray(labels)
+            own = indices == index
+            above = np.isin(indices, [i for i in order[position + 1:] if palette[4 * i + 3] == 255])
+            near = cv2.dilate(own.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1,) * 2))
+            mask = Image.fromarray(np.where(own | (above & near.astype(bool)), 0, 255).astype(np.uint8))
+        else:
+            mask = labels.copy()
+            mask.putpalette([v for i in range(256) for v in ([0] * 3 if i == index else [255] * 3)])
+            mask.info.clear()
         bitmap = BytesIO()
         mask.convert("1").save(bitmap, format="PPM")
         layer = destination.with_name("layer.svg")
         tolerance = {"シンプル": "0.5", "標準": "0.2", "高精細": "0.1"}[preset]
+        # Restored layers have exact colors; a low alphamax keeps their corners sharp (best of 1, 0.6, 0.2).
         subprocess.run(["potrace", "--svg", "--turdsize", "0", "--opttolerance", tolerance,
+                        "--alphamax", "0.2" if reach else "1",
                         "--output", str(layer), "-"], input=bitmap.getvalue(), check=True)
         paths_size += layer.stat().st_size
         if paths_size >= MAX_OUTPUT:
@@ -71,7 +87,7 @@ def smooth_palette(labels, destination, preset):
     ET.ElementTree(root).write(destination, encoding="utf-8")
 
 
-def palette_svg(image, destination, binary, preset):
+def palette_svg(image, destination, binary, preset, reach=0):
     from itertools import groupby
     from PIL import Image
 
@@ -84,7 +100,7 @@ def palette_svg(image, destination, binary, preset):
         image = white.convert("L").point(lambda value: 255 if value >= 128 else 0).convert("RGBA")
     labels = color_labels(image, 2 if binary else colors)
     if shutil.which("potrace"):
-        smooth_palette(labels, destination, preset)
+        smooth_palette(labels, destination, preset, reach)
         return
     image = labels.convert("RGBA")
     width, height = image.size
@@ -293,11 +309,16 @@ def convert(directory, color, preset, repair="off", engine="vtracer"):
     rgba.save(preview)
     svg = directory / "output.svg"
     if engine == "palette":
-        palette_svg(rgba, svg, binary, preset)
+        palette_svg(rgba, svg, binary, preset, reach=2 * scale if repair == "restore" else 0)
     else:
         trace(rgba, preview, svg, binary, preset, scale)
     if scale > 1:
         fit_svg(svg, *display)
+    if repair == "restore" and not binary and svg.stat().st_size < 1024**2:
+        # Line art regressed in bench/restore_bench.py (crossing strokes lost detail), so only color.
+        # Larger SVGs are photo-like detail rather than shapes, and the pure-Python pass gets slow.
+        import vector
+        vector.regularize(svg)
     return 0
 
 

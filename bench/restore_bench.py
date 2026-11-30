@@ -7,20 +7,28 @@ the input, and its SVG is rendered back at ground-truth size for comparison.
     .venv/bin/python bench/restore_bench.py --cases 12 --denoise なし 弱 強
 
 Metrics (higher is better except where noted):
-  psnr   PSNR in dB of the re-rendered SVG against the clean render.
-  wrong  % of pixels whose nearest palette color differs from the clean render
-         (lower is better); measures shape error while ignoring antialiasing.
-  kib    SVG size (lower is better).
+  psnr     PSNR in dB of the re-rendered SVG against the clean render.
+  wrong    % of pixels whose nearest palette color differs from the clean render
+           (lower is better); measures shape error while ignoring antialiasing.
+  corner   wrong % within 1.5 source pixels of the true polygon and rectangle
+           corners (lower is better); grows when corners are rounded off.
+  dev      mean distance, in source pixels, from the output's color boundaries
+           to the true ones (capped at 2; lower is better); grows when straight
+           edges and arcs wobble.
+  pts      coordinate pairs in the SVG paths (lower is simpler to edit).
+  kib      SVG size (lower is better).
 The "bicubic" row is the degraded input upscaled without tracing.
 """
 import argparse
 import io
 import math
 import random
+import re
 import sys
 import tempfile
 from pathlib import Path
 
+import cv2
 import numpy as np
 import resvg_py
 from PIL import Image
@@ -43,7 +51,7 @@ def blob(rng, cx, cy, r):
 
 
 def artwork(rng, kind):
-    shapes = []
+    shapes, corners = [], []
     palette = rng.sample(COLORS, 5)
     for _ in range(rng.randint(4, 7)):
         cx, cy, r = rng.uniform(80, 432), rng.uniform(80, 432), rng.uniform(30, 110)
@@ -59,13 +67,17 @@ def artwork(rng, kind):
         if shape == "circle":
             shapes.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" {fill}/>')
         elif shape == "rect":
+            angle = rng.uniform(-30, 30)
             shapes.append(f'<rect x="{cx - r:.1f}" y="{cy - r / 2:.1f}" width="{2 * r:.1f}" height="{r:.1f}" '
-                          f'transform="rotate({rng.uniform(-30, 30):.1f} {cx:.1f} {cy:.1f})" {fill}/>')
+                          f'transform="rotate({angle:.1f} {cx:.1f} {cy:.1f})" {fill}/>')
+            turn = math.radians(round(angle, 1))
+            corners += [(cx + dx * math.cos(turn) - dy * math.sin(turn), cy + dx * math.sin(turn) + dy * math.cos(turn))
+                        for dx, dy in ((-r, -r / 2), (r, -r / 2), (r, r / 2), (-r, r / 2))]
         elif shape == "polygon":
             n = rng.choice([3, 5, 6])
-            points = " ".join(f"{cx + r * math.cos(2 * math.pi * i / n + 0.3):.1f},{cy + r * math.sin(2 * math.pi * i / n + 0.3):.1f}"
-                              for i in range(n))
-            shapes.append(f'<polygon points="{points}" {fill}/>')
+            vertices = [(cx + r * math.cos(2 * math.pi * i / n + 0.3), cy + r * math.sin(2 * math.pi * i / n + 0.3)) for i in range(n)]
+            shapes.append(f'<polygon points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in vertices)}" {fill}/>')
+            corners += vertices
         else:
             shapes.append(blob(rng, cx, cy, r) + f" {fill}/>")
     if kind == "color":
@@ -76,7 +88,7 @@ def artwork(rng, kind):
                           f'stroke-width="{rng.choice([4, 6])}" stroke-linecap="round"/>')
     body = "".join(shapes)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{SIZE}" height="{SIZE}" viewBox="0 0 {SIZE} {SIZE}">'
-            f'<rect width="100%" height="100%" fill="#fff"/>{body}</svg>'), ["#ffffff", "#111111"] + palette
+            f'<rect width="100%" height="100%" fill="#fff"/>{body}</svg>'), ["#ffffff", "#111111"] + palette, corners
 
 
 def render(svg, size=SIZE):
@@ -99,12 +111,33 @@ def nearest(image, palette):
     return ((pixels - colors) ** 2).sum(-1).argmin(-1)
 
 
-def score(output, truth, palette):
+def boundary(labels):
+    edge = np.zeros(labels.shape, bool)
+    edge[:, 1:] |= labels[:, 1:] != labels[:, :-1]
+    edge[1:] |= labels[1:] != labels[:-1]
+    return edge
+
+
+def score(output, truth, palette, corners, source):
     a, b = np.asarray(output, dtype=np.float64), np.asarray(truth, dtype=np.float64)
     mse = ((a - b) ** 2).mean()
     psnr = 99.0 if mse == 0 else 10 * math.log10(255**2 / mse)
-    wrong = 100 * (nearest(output, palette) != nearest(truth, palette)).mean()
-    return psnr, wrong
+    got, want = nearest(output, palette).reshape(SIZE, SIZE), nearest(truth, palette).reshape(SIZE, SIZE)
+    wrong = got != want
+    y, x = np.mgrid[:SIZE, :SIZE]
+    radius = 1.5 * SIZE / source
+    near = np.zeros(wrong.shape, bool)
+    for cx, cy in corners:
+        near |= (x - cx) ** 2 + (y - cy) ** 2 <= radius**2
+    corner = 100 * wrong[near].mean() if near.any() else float("nan")
+    distance = cv2.distanceTransform((~boundary(want)).astype(np.uint8), cv2.DIST_L2, 5) * source / SIZE
+    dev = float(np.minimum(distance[boundary(got)], 2).mean())
+    return psnr, 100 * wrong.mean(), corner, dev
+
+
+def points(svg):
+    numbers = sum(len(re.findall(r"-?\d*\.?\d+(?:e-?\d+)?", d)) for d in re.findall(r'\sd="([^"]*)"', svg))
+    return numbers / 2 + 2 * svg.count("<circle")
 
 
 def run_case(degraded, color, preset, denoise, engine):
@@ -115,7 +148,7 @@ def run_case(degraded, color, preset, denoise, engine):
         if code:
             raise RuntimeError(f"convert exited {code}")
         svg = (directory / "output.svg").read_text(encoding="utf-8")
-    return render(svg), len(svg.encode()) / 1024
+    return render(svg), points(svg), len(svg.encode()) / 1024
 
 
 def main():
@@ -134,18 +167,21 @@ def main():
     rng = random.Random(args.seed)
     cases = []
     for i in range(args.cases):
-        svg, palette = artwork(rng, args.kind)
+        svg, palette, corners = artwork(rng, args.kind)
         truth = render(svg)
-        cases.append((truth, palette, degrade(truth, rng, args.edge[i % len(args.edge)], args.aliased)))
+        edge = args.edge[i % len(args.edge)]
+        cases.append((truth, palette, corners, edge, degrade(truth, rng, edge, args.aliased)))
 
     color = "白黒" if args.kind == "lineart" else "カラー"
-    rows = [("bicubic", "-", [(*score(d.resize(t.size, Image.Resampling.BICUBIC), t, p), float("nan")) for t, p, d in cases])]
+    nan = float("nan")
+    rows = [("bicubic", "-", [(*score(d.resize(t.size, Image.Resampling.BICUBIC), t, p, c, e), nan, nan)
+                              for t, p, c, e, d in cases])]
     for preset in args.preset:
         for denoise in args.denoise:
             results = []
-            for index, (truth, palette, degraded) in enumerate(cases):
-                output, kib = run_case(degraded, color, preset, denoise, args.engine)
-                results.append((*score(output, truth, palette), kib))
+            for index, (truth, palette, corners, edge, degraded) in enumerate(cases):
+                output, pts, kib = run_case(degraded, color, preset, denoise, args.engine)
+                results.append((*score(output, truth, palette, corners, edge), pts, kib))
                 if args.save and index == 0:
                     args.save.mkdir(parents=True, exist_ok=True)
                     truth.save(args.save / "truth.png")
@@ -154,10 +190,11 @@ def main():
             rows.append((preset, denoise, results))
 
     print(f"{args.cases} {args.kind}{' aliased' if args.aliased else ''} cases, input edge {args.edge}, engine {args.engine}")
-    print(f"{'preset':8} {'denoise':8} {'psnr':>7} {'wrong%':>7} {'kib':>7}")
+    print(f"{'preset':8} {'denoise':8} {'psnr':>7} {'wrong%':>7} {'corner%':>8} {'dev':>6} {'pts':>7} {'kib':>7}")
     for preset, denoise, results in rows:
-        psnr, wrong, kib = (float(np.mean(column)) for column in zip(*results))
-        print(f"{preset:8} {denoise:8} {psnr:7.2f} {wrong:7.2f} {kib:7.1f}")
+        psnr, wrong, corner, dev, pts, kib = (float(np.nanmean(column)) if not np.isnan(column).all() else float("nan")
+                                                for column in map(np.array, zip(*results)))
+        print(f"{preset:8} {denoise:8} {psnr:7.2f} {wrong:7.2f} {corner:8.2f} {dev:6.3f} {pts:7.0f} {kib:7.1f}")
 
 
 if __name__ == "__main__":

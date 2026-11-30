@@ -90,7 +90,7 @@ preset = st.select_slider("描き込みの細かさ", ["シンプル", "標準",
                           help="淡い色の差を残したい場合は高精細を選んでください。カラーの代替変換ではシンプル16色、標準64色、高精細128色まで使用します。")
 repair = st.radio("画像の修復", list(REPAIRS), horizontal=True,
                   help="ノイズ除去は圧縮ノイズや点状のゴミを減らします。ロゴ・図形を復元は色を少数の平坦な色にまとめ、"
-                       "小さい画像を最大4倍に拡大してから輪郭を推定します。グラデーションや写真には向きません。")
+                       "小さい画像を最大4倍に拡大してから輪郭を推定し、カラーでは直線・円・角を整えます。グラデーションや写真には向きません。")
 zoom = st.select_slider("PNGの倍率", [1, 2, 4], value=2, format_func=lambda value: f"{value}倍",
                         help=f"SVGを再描画したPNGの倍率です。長辺は最大{MAX_RENDER:,} pxです。")
 if st.button("SVGに変換", type="primary"):
