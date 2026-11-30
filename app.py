@@ -74,6 +74,7 @@ st.set_page_config(page_title="PNG → SVG")
 st.title("PNG → SVG")
 st.write("ロゴやイラストの輪郭をトレースし、拡大できるSVGに変換します。"
          "小さい画像や圧縮で荒れた画像は、輪郭を整えたSVGと高解像度PNGとして修復できます。")
+st.markdown("[ソースコード（GitHub）](https://github.com/kenken-trpg/png-to-svg-tracer)")
 if trace_edge("高精細") == 2048:
     st.caption("ローカル変換では、高精細は長辺2,048 px、シンプル・標準は1,024 pxまでトレースします。")
 else:
