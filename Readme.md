@@ -38,3 +38,9 @@ PNG_TRACER_PROFILE=local .venv/bin/streamlit run app.py
 ローカル設定でのVTracer変換では、「高精細」の長辺は最大2,048 px、「シンプル」「標準」は最大1,024 pxです。原画が上限より小さい場合は原寸を使用します。環境変数を省略するとCloudと同じ設定になります。代替の変換（Potrace）も使う場合は、Potraceをインストールしてください（macOSでは `brew install potrace`）。
 
 テストの実行方法は [開発ガイド](docs/development.md#テスト) にあります。
+
+## ライセンス
+
+[MIT No Attribution（MIT-0）](LICENSE) です。著作権表示やこのリポジトリへの言及なしに、複製・改変・再配布・商用利用ができます。
+
+依存ライブラリにはそれぞれのライセンスが適用されます（Streamlit・OpenCVはApache-2.0、VTracer・resvg-pyはMIT など）。代替の変換で使うPotraceはGPLです。このリポジトリには含めず、別のコマンドとして呼び出しています。
