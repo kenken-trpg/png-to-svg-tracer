@@ -7,6 +7,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
+      time: "10:00"
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
     labels: [dependencies]
@@ -17,13 +18,24 @@ updates:
       # Test and lint tools change no behavior of the app: one pull request for all of them.
       dev-tools:
         patterns: [pytest*, playwright, ruff, pip-audit]
+      runtime-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      pip-security:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
       day: monday
+      time: "10:00"
       timezone: Asia/Tokyo
     labels: [dependencies]
     groups:
       actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      actions-security:
+        applies-to: security-updates
         patterns: ["*"]
