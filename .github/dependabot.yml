@@ -10,6 +10,9 @@ updates:
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
     labels: [dependencies]
+    ignore:
+      - dependency-name: "vtracer" # Revisit in #4
+        update-types: ["version-update:semver-major"]
     groups:
       # Test and lint tools change no behavior of the app: one pull request for all of them.
       dev-tools:
