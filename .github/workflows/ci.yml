@@ -81,4 +81,6 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install "$(grep '^pip-audit==' requirements-dev.txt)"
-      - run: pip-audit -r requirements.txt --progress-spinner off
+      # CVE-2026-137940: ImageMath integer division crash in Pillow <= 13.0.0, no fix released yet.
+      # The app never uses ImageMath. Remove the ignore when a fixed Pillow is out.
+      - run: pip-audit -r requirements.txt --progress-spinner off --ignore-vuln CVE-2026-137940
